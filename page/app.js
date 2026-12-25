@@ -10,12 +10,12 @@
       providerPlaceholder: 'https://free.pirten.com', prefixPlaceholder: '自动推导', remove: '移除',
       compactTitle: 'Codex 原生压缩', compactHelp: '达限后通知 Codex 在下一次模型请求前压缩。', nativeToggle: '启用 Codex 原生压缩',
       turnLimit: '普通请求轮数', turnLimitHelp: '允许范围 78–80。工具调用后的模型请求也计入。',
-      tokenLimit: '输入 token 阈值', tokenLimitHelp: '允许范围 180K–200K。优先使用上游实际用量校准估算。',
+      tokenLimit: '输入 token 阈值', tokenLimitHelp: '允许范围 180K–200K。发送前估算请求大小，原生压缩还会检查当前回复的实际输入量。',
       itemLimit: '模型输出项保护', itemLimitHelp: '0 表示关闭。推理项和并行工具项可能让它提前触发。',
       historyRecovery: '从已有历史补算轮数', historyRecoveryHelp: '包括安装插件或重新启用之前的回复组。',
       cacheTitle: '缓存相关处理', cacheHelp: '按需关闭会改写上游会话标识或请求历史的功能。',
       rotateIds: '按上下文窗口轮换 ID', rotateIdsHelp: '同一窗口保持稳定，压缩进入下一窗口后更新上游 ID。',
-      fallbackTrim: '启用本地历史裁剪兜底', fallbackTrimHelp: '只在原生压缩 hook 没有提供请求标记时运行，会改写上游历史。',
+      fallbackTrim: '启用本地历史裁剪兜底', fallbackTrimHelp: '关闭原生压缩或缺少请求标记时，按轮数和输入量裁剪。完整请求过大或文本摘要失败后重试时，也会尝试缩短历史。',
       transportModels: '完整 ID 轮换的模型', transportModelsHelp: '每行一个上游模型 ID。填写后可启用 pirten-compact 路由，同步修改请求头和请求体。该 Provider 需要在 Magpie 登录。',
       rotationNote: '当前未配置 pirten-compact 模型。使用已有 Provider 时，请求体中的 ID 会更新，HTTP 请求头可能仍保留原 ID。',
       advanced: '高级设置', signalTokens: '压缩信号 total_tokens', signalTokensHelp: '需高于 Codex 自动压缩阈值。显示的总用量会包含此信号值。',
@@ -34,12 +34,12 @@
       providerPlaceholder: 'https://free.pirten.com', prefixPlaceholder: 'Detect automatically', remove: 'Remove',
       compactTitle: 'Codex native compaction', compactHelp: 'Notify Codex to compact before its next model request when a limit is reached.', nativeToggle: 'Enable Codex native compaction',
       turnLimit: 'Ordinary request limit', turnLimitHelp: '78–80. Model requests after tool calls count too.',
-      tokenLimit: 'Input token threshold', tokenLimitHelp: '180K–200K. Upstream input usage calibrates the estimate when available.',
+      tokenLimit: 'Input token threshold', tokenLimitHelp: '180K–200K. Request size is estimated before sending. Native compaction also checks the current reply’s reported input usage.',
       itemLimit: 'Model output item guard', itemLimitHelp: '0 disables it. Reasoning and parallel tool items can trigger it earlier.',
       historyRecovery: 'Recover turns from history', historyRecoveryHelp: 'Includes reply groups from before install or re-enabling.',
       cacheTitle: 'Cache-related handling', cacheHelp: 'Turn off features that rewrite upstream session IDs or request history.',
       rotateIds: 'Rotate IDs per context window', rotateIdsHelp: 'Keep IDs stable within a window and update upstream IDs after compaction.',
-      fallbackTrim: 'Enable local history trimming fallback', fallbackTrimHelp: 'Runs only when the native compaction hook did not mark the request. It rewrites upstream history.',
+      fallbackTrim: 'Enable local history trimming fallback', fallbackTrimHelp: 'Applies turn and input limits when native compaction is off or a request marker is missing. Also shortens oversized full histories and retries of failed text checkpoints when possible.',
       transportModels: 'Models for full ID rotation', transportModelsHelp: 'One upstream model ID per line. Enables the pirten-compact route to update request headers and body. Sign in to this Provider in Magpie.',
       rotationNote: 'No pirten-compact models are configured. With an existing Provider, body IDs update while HTTP headers may retain their original IDs.',
       advanced: 'Advanced settings', signalTokens: 'Compaction signal total_tokens', signalTokensHelp: 'Keep it above Codex auto-compaction threshold. The displayed total includes this signal.',
@@ -70,8 +70,13 @@
   }
 
   function updateThresholdState() {
-    const disabled = !byId('auto-compact').checked;
-    document.querySelectorAll('#threshold-fields input').forEach(input => { input.disabled = disabled; });
+    const nativeOff = !byId('auto-compact').checked;
+    const bothOff = nativeOff && !byId('fallback-trim').checked;
+    byId('turn-limit').disabled = bothOff;
+    byId('token-limit').disabled = bothOff;
+    byId('item-limit').disabled = nativeOff;
+    byId('history-recovery').disabled = nativeOff;
+    byId('signal-tokens').disabled = nativeOff;
     byId('rotation-note').hidden = !byId('rotate-ids').checked || byId('transport-models').value.trim().length > 0;
   }
 

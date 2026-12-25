@@ -6,6 +6,95 @@ import vm from 'node:vm';
 
 const root = import.meta.dirname;
 
+// Run the shipped page scripts with the bridge and the subset of the DOM
+// they use. Bind static controls from the HTML so a renamed ID breaks tests.
+class PageElement {
+  children = [];
+  dataset = {};
+  listeners = {};
+  classList = { toggle() {} };
+  value = '';
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren() { this.children = []; }
+  addEventListener(type, listener) { this.listeners[type] = listener; }
+  emit(type) { return this.listeners[type](); }
+  querySelectorAll(selector) {
+    assert.equal(selector, '.provider-rule');
+    return this.children.filter(child => child.className === 'provider-rule');
+  }
+  querySelector(selector) {
+    return this.children.flatMap(child => child.children).find(child =>
+      selector === '[data-rule-field="' + child.dataset.ruleField + '"]');
+  }
+}
+
+async function openSettings(options = {}, save = async values => values) {
+  const html = await readFile(path.join(root, 'page/index.html'), 'utf8');
+  const controls = {};
+  const inputs = [];
+  const labels = [];
+  for (const [, tag, attributes] of html.matchAll(/<(\w+)\s+([^>]+)>/g)) {
+    const element = new PageElement();
+    const id = attributes.match(/\bid="([^"]+)"/)?.[1];
+    const copy = attributes.match(/data-copy="([^"]+)"/)?.[1];
+    if (id) controls[id] = element;
+    if (tag === 'input' || tag === 'textarea') inputs.push(element);
+    if (copy) {
+      element.dataset.copy = copy;
+      labels.push(element);
+    }
+  }
+  const document = {
+    createElement: () => new PageElement(),
+    getElementById: id => controls[id],
+    querySelectorAll: selector => ({ '[data-copy]': labels, 'input, textarea': inputs })[selector],
+  };
+  let changeTheme;
+  const magpie = {
+    ready: Promise.resolve({ lang: 'zh' }),
+    onTheme(callback) { changeTheme = callback; },
+    options: { get: async () => options, set: save },
+  };
+  const context = { document, magpie, URL };
+  for (const script of ['config.js', 'app.js']) {
+    vm.runInNewContext(await readFile(path.join(root, 'page', script), 'utf8'), context);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  return { controls, changeTheme, label: key => labels.find(item => item.dataset.copy === key).textContent };
+}
+
+test('thresholds follow both switches and survive language changes and a bridge save', async () => {
+  let saved;
+  const { controls, changeTheme, label } = await openSettings({ autoCompact: false }, values => { saved = values; });
+  for (const native of [false, true]) {
+    for (const trim of [true, false]) {
+      controls['auto-compact'].checked = native;
+      controls['auto-compact'].emit('input');
+      controls['fallback-trim'].checked = trim;
+      controls['fallback-trim'].emit('input');
+      assert.equal(controls['turn-limit'].disabled, !native && !trim);
+      assert.equal(controls['token-limit'].disabled, !native && !trim);
+      for (const id of ['item-limit', 'history-recovery', 'signal-tokens']) {
+        assert.equal(controls[id].disabled, !native);
+      }
+    }
+  }
+  controls['auto-compact'].checked = false;
+  controls['fallback-trim'].checked = true;
+  controls['fallback-trim'].emit('input');
+  controls['turn-limit'].value = '80';
+  controls['turn-limit'].emit('input');
+  assert.match(label('fallbackTrimHelp'), /摘要/);
+  changeTheme({ lang: 'en-US' });
+  assert.match(label('fallbackTrimHelp'), /checkpoint/);
+  assert.equal(controls.save.textContent, 'Save settings');
+  await controls.save.emit('click');
+  assert.equal(saved.turnLimit, 80);
+  assert.equal(saved.autoCompact, false);
+  assert.equal(saved.fallbackTrim, true);
+  assert.equal(controls.status.textContent, 'Settings saved');
+});
+
 test('Magpie page manifest and shipped assets follow the official page contract', async () => {
   const pkg = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
   assert.equal(pkg.magpie.page.file, 'page/index.html');

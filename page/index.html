@@ -51,7 +51,7 @@
         <label class="field" for="token-limit">
           <span data-copy="tokenLimit">输入 token 阈值</span>
           <input id="token-limit" type="number" min="180000" max="200000" step="1000" inputmode="numeric">
-          <small data-copy="tokenLimitHelp">允许范围 180K–200K。优先使用上游实际用量校准估算。</small>
+          <small data-copy="tokenLimitHelp">允许范围 180K–200K。发送前估算请求大小，原生压缩还会检查当前回复的实际输入量。</small>
         </label>
         <label class="field" for="item-limit">
           <span data-copy="itemLimit">模型输出项保护</span>
@@ -93,7 +93,7 @@
       <div class="toggle-row">
         <div>
           <label for="fallback-trim" data-copy="fallbackTrim">启用本地历史裁剪兜底</label>
-          <p data-copy="fallbackTrimHelp">仅在异步计数 hook 未提供原生压缩标记时运行，会改写提交给上游的历史。</p>
+          <p data-copy="fallbackTrimHelp">关闭原生压缩或缺少请求标记时，按轮数和输入量裁剪。完整请求过大或文本摘要失败后重试时，也会尝试缩短历史。</p>
         </div>
         <label class="switch">
           <span class="sr-only" data-copy="fallbackTrim">启用本地历史裁剪兜底</span>
