@@ -91,7 +91,7 @@ function threshold(value, min, max) {
   return Number.isSafeInteger(value) && value >= min && value <= max ? value : min;
 }
 
-export function tokenLimit(options) {
+export function tokenLimit(options = {}) {
   return threshold(options.tokenLimit ?? options.tokenThreshold, 180000, 200000);
 }
 
@@ -538,10 +538,11 @@ function turnLimitReached(response, state, options) {
   const reported = response.usage?.input_tokens;
   // Prefer the measurement for this reply to extrapolation from earlier
   // requests. A locally oversized history still needs a native checkpoint.
-  const measured = Number.isSafeInteger(reported) && reported > 0;
+  const inputTokens = Number.isSafeInteger(reported) && reported > 0 ? reported :
+    (state.estimateVerified ? state.estimatedTokens : 0);
   return state.attempts >= turnLimit ||
     (itemLimit > 0 && state.modelItems + responseItems >= itemLimit) ||
-    state.serializedSize >= limit || (measured ? reported : state.estimatedTokens) >= limit;
+    state.serializedSize >= limit || inputTokens >= limit;
 }
 
 export function signalTokens(options) {

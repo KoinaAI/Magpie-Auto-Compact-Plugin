@@ -7,7 +7,7 @@ import { rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
-  estimateTokens, historyUsage, isCompactionRequest, providerRule, signalTokens, tokenLimit, turnMetadata,
+  estimateTokens, historyUsage, isCompactionRequest, providerRule, ruleAccepts, signalTokens, tokenLimit, turnMetadata,
 } from "./pirten.middleware.js";
 
 const MARKER = "__magpie_pirten_turn_limit_v1";
@@ -138,12 +138,14 @@ function savedState(file, limit) {
           Number.isSafeInteger(saved.serializedSize) && saved.serializedSize >= 0) {
         state.inputTokens = saved.inputTokens;
         state.serializedSize = saved.serializedSize;
+        state.verified = saved.verified === true;
       }
       // Older v1 files only have the last sample, which may be a delta.
       if (Number.isSafeInteger(saved.fullInputTokens) && saved.fullInputTokens > 0 &&
           Number.isSafeInteger(saved.fullSize) && saved.fullSize > 0) {
         state.fullInputTokens = saved.fullInputTokens;
         state.fullSize = saved.fullSize;
+        state.fullVerified = saved.fullVerified === true;
       }
       return state;
     }
@@ -210,6 +212,7 @@ export async function onRequest(body, ctx) {
   const serializedSize = identity.compact ? 0 : estimateTokens(body);
   const incremental = Boolean(body.previous_response_id || body.conversation);
   let estimatedTokens = serializedSize;
+  let estimateVerified = false;
   let compactSequence;
   let recovery = false;
   const attempts = await withLock(file + ".lock", ctx.signal, async () => {
@@ -227,8 +230,10 @@ export async function onRequest(body, ctx) {
     }
     if (incremental) {
       estimatedTokens += previous.inputTokens || 0;
+      estimateVerified = previous.verified === true;
     } else if (previous.fullSize && serializedSize >= previous.fullSize) {
       estimatedTokens = previous.fullInputTokens + (serializedSize - previous.fullSize);
+      estimateVerified = previous.fullVerified === true;
     }
     const recovered = options.historyRecovery === false ? 0 : usage.replies;
     const next = Math.min(Number.MAX_SAFE_INTEGER, Math.max(previous.attempts, recovered) + 1);
@@ -241,7 +246,7 @@ export async function onRequest(body, ctx) {
   // trimmed history. Never pair its original size with a shortened prompt.
   const mayTrim = !incremental && options.fallbackTrim !== false &&
     (recovery || options.autoCompact === false || serializedSize >= tokenLimit(options));
-  state.pirtenCounterSample = { file, attempts, serializedSize, compactSequence, incremental, mayTrim };
+  state.pirtenCounterSample = { file, attempts, serializedSize, compactSequence, incremental, mayTrim, rule };
   return {
     ...body,
     [MARKER]: {
@@ -250,6 +255,7 @@ export async function onRequest(body, ctx) {
       attempts,
       modelItems: usage.modelItems,
       estimatedTokens,
+      estimateVerified,
       serializedSize,
       compact: identity.compact,
       recovery,
@@ -261,10 +267,16 @@ export async function onRequest(body, ctx) {
 export async function onResponse(reply, ctx) {
   const sample = ctx.state?.pirtenCounterSample;
   if (!sample) return;
+  // Magpie currently sends this hook the client-visible reply without the
+  // final route. Keep those samples advisory, even with a single rule: the
+  // gateway can still have fallen back to an unrelated provider.
+  if (ctx.provider && !ruleAccepts(ctx.provider, sample.rule)) return;
+  const verified = Boolean(ctx.provider);
   const completed = ctx.success !== false && reply && !reply.error && (!reply.status || reply.status === "completed");
   const inputTokens = reply?.usage?.input_tokens;
-  const calibrated = completed && !sample.mayTrim && Number.isSafeInteger(inputTokens) && inputTokens > 0;
   const signalled = completed && reply.usage?.total_tokens >= signalTokens(ctx.options);
+  const calibrated = completed && !sample.mayTrim && Number.isSafeInteger(inputTokens) && inputTokens > 0 &&
+    (verified || signalled || inputTokens < tokenLimit(ctx.options));
   if (!sample.compactSequence && !calibrated && !signalled) return;
   await withLock(sample.file + ".lock", ctx.signal, async () => {
     const previous = savedState(sample.file, Number.MAX_SAFE_INTEGER);
@@ -276,9 +288,11 @@ export async function onResponse(reply, ctx) {
       if (calibrated) {
         previous.inputTokens = inputTokens;
         previous.serializedSize = sample.serializedSize;
+        previous.verified = verified;
         if (!sample.incremental) {
           previous.fullInputTokens = inputTokens;
           previous.fullSize = sample.serializedSize;
+          previous.fullVerified = verified;
         }
       }
       if (signalled && !previous.compactSequence) previous.phase = "signalled";

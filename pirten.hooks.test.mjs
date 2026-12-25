@@ -153,6 +153,24 @@ test('full history uses its own baseline across incremental, shrinking and local
     }
   }));
 
+test('unknown or mismatched final routes cannot inflate a later signal even when usage is absent', () =>
+  inState(defaultOptions, async options => {
+    for (const [name, input, route] of [
+      ['unrelated', 185000, { id: 'other' }], ['unknown', 185000], ['near', 179990], ['verified', 179990, provider],
+    ]) {
+      const ctx = { protocol: 'responses', options };
+      await countRequest(request(name), ctx);
+      await countResponse({ ...success, usage: { input_tokens: input, total_tokens: input + 20 } },
+        { ...ctx, provider: route });
+      const marked = await countRequest(request(name, [{ role: 'user', content: 'a'.repeat(300) }]),
+        { protocol: 'responses', options });
+      const next = { ...upstream(marked, options).ctx, status: 200 };
+      assert.equal(onResponse({ ...success, usage: { input_tokens: 200 } }, next), undefined);
+      assert.equal(Boolean(onResponse(success, next)), name === 'verified');
+      if (input === 185000) assert.ok(marked.__magpie_pirten_turn_limit_v1.estimatedTokens < 1000);
+    }
+  }));
+
 test('default durable state follows Magpie user configuration instead of the plugin folder', async () => {
   const configDirectory = await mkdtemp(path.join(os.tmpdir(), 'pirten-config-test-'));
   const previous = process.env.XDG_CONFIG_HOME;
