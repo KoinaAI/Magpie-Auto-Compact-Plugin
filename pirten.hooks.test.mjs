@@ -388,6 +388,18 @@ test('marked full turns can shed an oversized tool log before the first upstream
     }
   }));
 
+test('genuine totals at or above a custom signal do not mark a pending checkpoint', () =>
+  inState({ signalTokens: 45 }, async options => {
+    const ctx = { protocol: 'responses', options };
+    for (const total of [45, 46]) {
+      await countRequest(request(), ctx);
+      await countResponse({ ...success, usage: { input_tokens: 40, output_tokens: total - 40, total_tokens: total } }, ctx);
+      const saved = JSON.parse(await readFile(ctx.state.pirtenCounterSample.file, 'utf8'));
+      assert.equal(saved.phase, undefined);
+      assert.equal(saved.inputTokens, 40);
+    }
+  }));
+
 test('checkpoint retries reduce old history, retain the task and ignore out-of-order completions', () =>
   inState(defaultOptions, async options => {
     const system = { role: 'system', content: 'required' };
@@ -401,9 +413,11 @@ test('checkpoint retries reduce old history, retain the task and ignore out-of-o
     const compact = request('retry', [...history, prompt]);
     const context = () => ({ protocol: 'responses', options });
     const ordinary = context();
-    await countRequest(request('retry', history), ordinary);
+    const turn = await countRequest(request('retry', history), ordinary);
     const current = async () => JSON.parse(await readFile(ordinary.state.pirtenCounterSample.file, 'utf8'));
-    await countResponse({ ...success, usage: { total_tokens: 1000000000 } }, ordinary);
+    const response = onResponse({ ...success, usage: { input_tokens: 180000 } },
+      { ...upstream(turn, options).ctx, status: 200 });
+    await countResponse(response, ordinary);
     assert.equal((await current()).phase, 'signalled');
 
     const first = context();

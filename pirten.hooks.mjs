@@ -356,7 +356,11 @@ export async function onResponse(reply, ctx) {
   const verified = Boolean(ctx.provider);
   const completed = ctx.success !== false && reply && !reply.error && (!reply.status || reply.status === "completed");
   const inputTokens = reply?.usage?.input_tokens;
-  const signalled = completed && reply.usage?.total_tokens >= signalTokens(ctx.options);
+  // The middleware raises only the total. A genuine high usage report can
+  // reach the configured value without the gateway having sent a signal.
+  const signal = signalTokens(ctx.options);
+  const signalled = completed && reply.usage?.total_tokens === signal &&
+    inputTokens + reply.usage.output_tokens < signal;
   const calibrated = completed && !sample.mayTrim && Number.isSafeInteger(inputTokens) && inputTokens > 0 &&
     (verified || signalled || inputTokens < tokenLimit(ctx.options));
   if (!sample.compactSequence && !calibrated && !signalled) return;
