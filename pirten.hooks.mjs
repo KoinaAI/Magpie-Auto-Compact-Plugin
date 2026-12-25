@@ -187,28 +187,36 @@ function uuidFrom(seed, purpose, scope) {
   return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) + "-" + hex.slice(16, 20) + "-" + hex.slice(20);
 }
 
+async function readSeed(file) {
+  try {
+    const value = (await readFile(file, "utf8")).trim();
+    if (!/^[a-f0-9]{64}$/i.test(value)) throw new Error("The session rotation key is invalid");
+    return Buffer.from(value, "hex");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+}
+
 async function rotationIds(directory, identity, budget) {
-  return withLock(path.join(directory, "rotation-key.lock"), budget, async () => {
-    const file = path.join(directory, "rotation-key");
-    let seed;
-    try {
-      seed = Buffer.from((await readFile(file, "utf8")).trim(), "hex");
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-      seed = randomBytes(32);
-      await atomicWrite(file, seed.toString("hex"), budget);
-    }
-    if (seed.length !== 32) throw new Error("The session rotation key is invalid");
-    const scope = [identity.key, identity.providerScope, identity.session, identity.thread, identity.window, identity.contextWindow];
-    // Codex root threads reuse the session ID. Keep that relationship and
-    // the native "<thread>:<number>" shape for numbered window identifiers.
-    const sessionId = uuidFrom(seed, "session", scope);
-    const threadId = identity.thread === identity.session ? sessionId : uuidFrom(seed, "thread", scope);
-    const suffix = identity.window.slice(identity.thread.length);
-    const windowId = identity.window.startsWith(identity.thread) && /^:\d+$/.test(suffix)
-      ? threadId + suffix : uuidFrom(seed, "window", scope);
-    return { sessionId, threadId, windowId, contextWindowId: uuidFrom(seed, "context-window", scope) };
+  const file = path.join(directory, "rotation-key");
+  // The seed is immutable and published by atomic rename. Only creators
+  // contend on the global lock, then recheck for a concurrent winner.
+  const seed = await readSeed(file) ?? await withLock(file + ".lock", budget, async () => {
+    const existing = await readSeed(file);
+    if (existing) return existing;
+    const created = randomBytes(32);
+    await atomicWrite(file, created.toString("hex"), budget);
+    return created;
   });
+  const scope = [identity.key, identity.providerScope, identity.session, identity.thread, identity.window, identity.contextWindow];
+  // Codex root threads reuse the session ID. Keep that relationship and
+  // the native "<thread>:<number>" shape for numbered window identifiers.
+  const sessionId = uuidFrom(seed, "session", scope);
+  const threadId = identity.thread === identity.session ? sessionId : uuidFrom(seed, "thread", scope);
+  const suffix = identity.window.slice(identity.thread.length);
+  const windowId = identity.window.startsWith(identity.thread) && /^:\d+$/.test(suffix)
+    ? threadId + suffix : uuidFrom(seed, "window", scope);
+  return { sessionId, threadId, windowId, contextWindowId: uuidFrom(seed, "context-window", scope) };
 }
 
 export async function onRequest(body, ctx) {

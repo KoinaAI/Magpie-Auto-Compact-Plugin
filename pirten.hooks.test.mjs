@@ -127,6 +127,21 @@ test('only the abandoned owner is removed when concurrent requests reclaim a sta
     assert.deepEqual(await readdir(options.stateDirectory), [path.basename(file)]);
   }));
 
+test('rotation shares one atomic seed and subsequent reads bypass the creation lock', () =>
+  inState({ autoCompact: false, rotateIds: true }, async options => {
+    const rotate = async () => {
+      const marked = await countRequest(request(), { protocol: 'responses', options });
+      return marked.__magpie_pirten_turn_limit_v1.rotation;
+    };
+    const rotations = await Promise.all(Array.from({ length: 10 }, rotate));
+    for (const rotation of rotations) assert.deepEqual(rotation, rotations[0]);
+    const file = path.join(options.stateDirectory, 'rotation-key');
+    await writeFile(file + '.lock', 'busy');
+    assert.deepEqual(await rotate(), rotations[0]);
+    await writeFile(file, 'a'.repeat(64) + 'broken');
+    await assert.rejects(rotate(), /rotation key is invalid/);
+  }));
+
 test('a later reservation alone does not discard a successful calibration', () =>
   inState(defaultOptions, async options => {
     const body1 = request('thread:0', [{ role: 'user', content: 'x'.repeat(1200) }]);
