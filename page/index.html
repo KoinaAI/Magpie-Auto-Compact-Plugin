@@ -104,7 +104,7 @@
       <label class="field model-list" for="transport-models">
         <span data-copy="transportModels">完整 ID 轮换的模型</span>
         <textarea id="transport-models" rows="2" spellcheck="false" placeholder="gpt-5.4"></textarea>
-        <small data-copy="transportModelsHelp">每行一个上游模型 ID。填写后可使用 pirten-compact 路由同步改写请求头和请求体，并在 Magpie 中登录该 Provider。</small>
+        <small data-copy="transportModelsHelp">每行一个上游模型 ID。pirten-compact 使用第一条规则的 HTTPS 地址，本机回环地址可用 HTTP。请在 Magpie 中登录该 Provider。</small>
       </label>
       <p class="inline-note" id="rotation-note" hidden data-copy="rotationNote">未填写模型时，现有 Provider 的 HTTP 请求头可能仍携带原 ID。</p>
     </section>

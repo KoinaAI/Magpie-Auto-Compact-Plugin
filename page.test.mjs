@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import vm from 'node:vm';
+import transport from './pirten.provider.mjs';
 
 const root = import.meta.dirname;
 
@@ -143,6 +144,54 @@ test('edits and resets while saving remain unsaved until the new draft is persis
     assert.equal(writes[1].tokenLimit, reset ? 180000 : 190000);
     assert.equal(writes[1].extra, reset ? undefined : true);
     assert.equal(controls['state-pill'].textContent, '');
+  }
+});
+
+test('dedicated Provider settings accept the same endpoints and model IDs as login', async () => {
+  let saved;
+  const { controls, changeTheme } = await openSettings({ transportModels: ['gpt'] }, values => { saved = values; });
+  const list = controls['provider-list'];
+  const models = controls['transport-models'];
+  const save = async (match, model) => {
+    saved = undefined;
+    list.children[0].querySelector('[data-rule-field="match"]').value = match;
+    list.emit('input');
+    models.value = model;
+    models.emit('input');
+    await controls.save.emit('click');
+  };
+  for (const match of ['pirten', 'http://ordinary.example', 'http://127.1', 'https://a:0',
+    'https://a:65536', 'https://a?', 'https://a/v1#', 'https://name@a', 'https://a/b c',
+    'https://a\\b', 'https://a:/v1', 'https://a?b', 'https://a/#b', 'ftp://a']) {
+    await save(match, 'gpt');
+    assert.equal(saved, undefined, match);
+    await assert.rejects(transport({}, { match, transportModels: ['gpt'] }));
+  }
+  for (const name of ['constructor', ' prototype ', '__proto__', 'two names', 'a\x01b']) {
+    await save('https://example.org', name);
+    assert.equal(saved, undefined, name);
+    assert.match(controls.status.textContent, /模型 ID/);
+    await assert.rejects(transport({}, { transportModels: [name] }));
+  }
+  changeTheme({ lang: 'en' });
+  await save('http://ordinary.example', 'gpt');
+  assert.match(controls.status.textContent, /Use HTTPS/);
+  await save('http://ordinary.example', '');
+  assert.equal(saved.match, 'http://ordinary.example');
+  for (const match of ['https://EXAMPLE.org:443/base/v1/', 'http://127.0.0.1:8090', 'http://[::1]']) {
+    await save(match, ' gpt\nvendor/gpt, gpt ');
+    assert.equal(saved.match, match);
+    assert.deepEqual([...saved.transportModels], ['gpt', 'vendor/gpt']);
+    const plugin = await transport({}, saved);
+    assert.equal(plugin.auth.provider, 'pirten-compact');
+  }
+});
+
+test('an invalid first rule cannot silently promote another login endpoint', async () => {
+  for (const providerRules of [[], [null, { match: 'https://free.pirten.com' }]]) {
+    const { controls } = await openSettings({ providerRules, transportModels: ['gpt'] }, () => assert.fail());
+    await controls.save.emit('click');
+    assert.match(controls.status.textContent, /需要填写 ID/);
   }
 });
 

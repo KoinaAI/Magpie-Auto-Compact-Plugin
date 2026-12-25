@@ -16,7 +16,7 @@
       cacheTitle: '缓存相关处理', cacheHelp: '按需关闭会改写上游会话标识或请求历史的功能。',
       rotateIds: '按上下文窗口轮换 ID', rotateIdsHelp: '同一窗口保持稳定，压缩进入下一窗口后更新上游 ID。',
       fallbackTrim: '启用本地历史裁剪兜底', fallbackTrimHelp: '关闭原生压缩或缺少请求标记时，按轮数和输入量裁剪。完整请求过大或文本摘要失败后重试时，也会尝试缩短历史。',
-      transportModels: '完整 ID 轮换的模型', transportModelsHelp: '每行一个上游模型 ID。填写后可启用 pirten-compact 路由，同步修改请求头和请求体。该 Provider 需要在 Magpie 登录。',
+      transportModels: '完整 ID 轮换的模型', transportModelsHelp: '每行一个上游模型 ID。pirten-compact 使用第一条规则的 HTTPS 地址，本机回环地址可用 HTTP。请在 Magpie 中登录该 Provider。',
       rotationNote: '当前未配置 pirten-compact 模型。使用已有 Provider 时，请求体中的 ID 会更新，HTTP 请求头可能仍保留原 ID。',
       advanced: '高级设置', signalTokens: '压缩信号 total_tokens', signalTokensHelp: '需高于 Codex 自动压缩阈值。显示的总用量会包含此信号值。',
       stateDirectory: '状态目录', stateDirectoryHelp: '留空时使用 Magpie 用户配置目录。', reset: '恢复默认', save: '保存设置',
@@ -25,7 +25,8 @@
       badUrl: 'Provider 地址需要是有效的 HTTP 或 HTTPS origin。', badTurn: '请求轮数需为 78–80 的整数。',
       badToken: '输入 token 阈值需为 180000–200000 的整数。', badItem: '模型输出项需为 0–100000 的整数。',
       badSignal: '压缩信号需为正整数。', pageUnavailable: '无法连接 Magpie 页面设置 API。',
-      transportNeedsOrigin: '完整 ID 轮换需要第一条 Provider 规则使用 HTTPS API origin。',
+      transportNeedsOrigin: '第一条规则需要 HTTPS 地址。HTTP 仅支持 127.0.0.1 或 [::1]。',
+      badModel: '请检查模型 ID，去掉空白和控制字符，避开 __proto__、constructor 和 prototype。',
     },
     en: {
       title: 'Pirten Auto Compact', intro: 'Choose Providers, compaction thresholds, and handling that can affect prompt caching.',
@@ -40,7 +41,7 @@
       cacheTitle: 'Cache-related handling', cacheHelp: 'Turn off features that rewrite upstream session IDs or request history.',
       rotateIds: 'Rotate IDs per context window', rotateIdsHelp: 'Keep IDs stable within a window and update upstream IDs after compaction.',
       fallbackTrim: 'Enable local history trimming fallback', fallbackTrimHelp: 'Applies turn and input limits when native compaction is off or a request marker is missing. Also shortens oversized full histories and retries of failed text checkpoints when possible.',
-      transportModels: 'Models for full ID rotation', transportModelsHelp: 'One upstream model ID per line. Enables the pirten-compact route to update request headers and body. Sign in to this Provider in Magpie.',
+      transportModels: 'Models for full ID rotation', transportModelsHelp: 'One upstream model ID per line. Sign in to pirten-compact in Magpie using the first rule’s HTTPS address. Loopback addresses also support HTTP.',
       rotationNote: 'No pirten-compact models are configured. With an existing Provider, body IDs update while HTTP headers may retain their original IDs.',
       advanced: 'Advanced settings', signalTokens: 'Compaction signal total_tokens', signalTokensHelp: 'Keep it above Codex auto-compaction threshold. The displayed total includes this signal.',
       stateDirectory: 'State directory', stateDirectoryHelp: 'Leave empty to use the Magpie user configuration directory.', reset: 'Restore defaults', save: 'Save settings',
@@ -49,7 +50,8 @@
       badUrl: 'Provider address must be a valid HTTP or HTTPS origin.', badTurn: 'Request limit must be an integer from 78 to 80.',
       badToken: 'Input threshold must be an integer from 180000 to 200000.', badItem: 'Model item limit must be an integer from 0 to 100000.',
       badSignal: 'Compaction signal must be a positive integer.', pageUnavailable: 'Magpie page settings API is unavailable.',
-      transportNeedsOrigin: 'Full ID rotation requires an HTTPS API origin in the first Provider rule.',
+      transportNeedsOrigin: 'Use HTTPS in the first rule. HTTP is allowed only for 127.0.0.1 or [::1].',
+      badModel: 'Remove whitespace and control characters from model IDs and avoid __proto__, constructor and prototype.',
     },
   };
 
@@ -168,17 +170,18 @@
       match: row.querySelector('[data-rule-field="match"]').value.trim(),
       modelPrefix: row.querySelector('[data-rule-field="modelPrefix"]').value.trim(),
     }));
+    const transportModels = config.modelNames(byId('transport-models').value);
+    if (transportModels.some(name => /[\s\x00-\x1f\x7f]/.test(name) ||
+        ['__proto__', 'constructor', 'prototype'].includes(name))) throw new Error(dictionary.badModel);
     for (const rule of rules) {
       if (!rule.match) throw new Error(dictionary.needMatch);
-      if (rule.match.includes('://')) {
-        let url;
-        try { url = new URL(rule.match); } catch { throw new Error(dictionary.badUrl); }
-        if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.search || url.hash) {
-          throw new Error(dictionary.badUrl);
-        }
-        const isDefaultPirten = url.protocol === 'https:' && url.hostname.toLowerCase() === 'free.pirten.com' && !url.port;
-        if (!isDefaultPirten && !rule.modelPrefix) throw new Error(dictionary.needPrefix);
+      const origin = config.apiOrigin(rule.match);
+      if (rule.match.includes('://') && !origin) throw new Error(dictionary.badUrl);
+      if (rule === rules[0] && transportModels.length && !origin?.startsWith('https://') &&
+          !/^http:\/\/(127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin)) {
+        throw new Error(dictionary.transportNeedsOrigin);
       }
+      if (origin && origin !== config.defaults.match && !rule.modelPrefix) throw new Error(dictionary.needPrefix);
       if (rule.modelPrefix && !rule.modelPrefix.endsWith('/')) rule.modelPrefix += '/';
     }
     const turnLimit = integerInput('turn-limit', 78, 80, dictionary.badTurn);
@@ -186,8 +189,6 @@
     const modelItemLimit = integerInput('item-limit', 0, 100000, dictionary.badItem);
     const signalTokens = Number(byId('signal-tokens').value);
     if (!Number.isSafeInteger(signalTokens) || signalTokens < 1) throw new Error(dictionary.badSignal);
-    const transportModels = config.modelNames(byId('transport-models').value);
-    if (transportModels.length && !rules[0]?.match.includes('://')) throw new Error(dictionary.transportNeedsOrigin);
     return config.normalize({
       ...state.options,
       match: rules[0]?.match || state.options.match,
