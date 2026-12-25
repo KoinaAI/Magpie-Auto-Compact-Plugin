@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { onProvider } from './pirten.middleware.js';
+import { historyUsage, onProvider } from './pirten.middleware.js';
 
 const provider = { id: 'pirten', origin: 'https://free.pirten.com' };
 const ctx = { protocol: 'responses', path: '/v1/responses', provider };
@@ -70,6 +70,26 @@ test('77 / 78 boundary, fixed instructions, latest question and output settings'
   assert.equal(onProvider(result, ctx), undefined);
   assert.deepEqual(onProvider(body, ctx), result);
   assert.equal(onProvider(body, { ...ctx, provider: { id: 'other' } }), undefined);
+});
+
+test('commentary, reasoning and final messages count as one reply in both paths', () => {
+  const turns = Array.from({ length: 78 }, (_, i) => [
+    { role: 'user', content: 'task ' + i },
+    { role: 'assistant', phase: 'commentary', content: 'thinking' },
+    { role: 'assistant', phase: 'final_answer', content: 'done' },
+  ]);
+  for (const count of [39, 77, 78]) {
+    const body = { input: turns.slice(0, count).flat() };
+    assert.equal(historyUsage(body).replies, count);
+    const result = onProvider(body, ctx);
+    if (count < 78) assert.equal(result, undefined);
+    else assert.deepEqual(result.input.slice(-36), turns.slice(-12).flat());
+  }
+  const summary = { role: 'user', content:
+    'Another language model started to solve this problem and produced a summary of its thinking process.' };
+  const body = { input: [...turns.flat(), summary, ...tools(2)] };
+  assert.equal(historyUsage(body).replies, 2);
+  assert.equal(onProvider(body, ctx), undefined);
 });
 
 test('one parallel tool batch is one round, with intact reasoning and paired outputs', () => {

@@ -157,10 +157,14 @@ export function isCompactionRequest(body, path = '') {
   return COMPACT_PROMPTS.some(prefix => startsWithText(prompt, prefix));
 }
 
-function modelItem(item) {
-  const type = item?.type;
-  return item?.role === 'assistant' || type === 'reasoning' || type === 'item_reference' ||
-    (typeof type === 'string' && type.endsWith('_call'));
+function isReply(kind) {
+  return kind === 'assistant' || kind === 'reasoning' || kind === 'call';
+}
+
+function isSummary(item) {
+  const { type, role, content } = item;
+  return type === 'compaction' || type === 'compaction_summary' || (role === 'user' &&
+    (type === undefined || type === 'message') && startsWithText(content, SUMMARY_PREFIX));
 }
 
 function startsWithText(content, prefix) {
@@ -182,20 +186,15 @@ export function historyUsage(body) {
   if (!Array.isArray(input)) return { replies, modelItems };
   for (const item of input) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const type = item.type;
-    const isModelItem = modelItem(item);
-    if (isModelItem) modelItems++;
-    const summary = type === 'compaction' || type === 'compaction_summary' || (item.role === 'user' &&
-      (type === undefined || type === 'message') && startsWithText(item.content, SUMMARY_PREFIX));
-    if (summary) {
+    const kind = kindOf(item);
+    if (isReply(kind) || item.type === 'item_reference') modelItems++;
+    if (isSummary(item)) {
       replies = 0;
       inReply = false;
-    } else if (type === 'item_reference') {
-      continue;
-    } else if (isModelItem) {
+    } else if (isReply(kind)) {
       if (!inReply) replies++;
       inReply = true;
-    } else if (typeof item.role === 'string' || (typeof type === 'string' && type.endsWith('_output'))) {
+    } else if (kind !== 'fixed' || item.role) {
       inReply = false;
     }
   }
@@ -223,20 +222,26 @@ function groupHistory(items, summaryPrompt) {
   const calls = new Map();
   let previous;
   let latestUser;
+  let summaryBoundary = 0;
   const rows = items.map(item => {
-    const kind = item === summaryPrompt ? 'fixed' : kindOf(item);
+    const summary = isSummary(item);
+    if (summary) summaryBoundary = groups.length;
+    const kind = item === summaryPrompt || summary ? 'fixed' : kindOf(item);
     const tokens = estimate(item);
-    if (kind === 'fixed') return { item, kind, tokens };
+    if (kind === 'fixed') {
+      if (item.role || summary) previous = undefined;
+      return { item, kind, tokens };
+    }
 
-    const continues = (kind === 'assistant' && previous === 'reasoning') ||
-      (kind === 'call' && (previous === 'reasoning' || previous === 'assistant' || previous === 'call')) ||
+    const continues = (isReply(kind) && isReply(previous)) ||
       (kind === 'result' && previous && previous !== 'user');
     // A user can steer the agent while a tool is still running. A late
     // result belongs to its call even when other messages intervened.
-    const paired = kind === 'result' && calls.get(item.call_id || item.tool_call_id);
-    if (!paired && !continues) groups.push({ turn: kind === 'user' ? 0 : 1, tokens: 0 });
+    const paired = kind === 'result' && calls.get(item.call_id || item.tool_call_id || item.approval_request_id);
+    if (!paired && !continues) groups.push({ turn: isReply(kind) ? 1 : 0, tokens: 0 });
     const group = paired || groups[groups.length - 1];
     if (kind === 'call' && item.call_id) calls.set(item.call_id, group);
+    if (item.type === 'mcp_approval_request' && item.id) calls.set(item.id, group);
     if (Array.isArray(item.tool_calls)) {
       for (const call of item.tool_calls) {
         if (call?.id) calls.set(call.id, group);
@@ -245,12 +250,14 @@ function groupHistory(items, summaryPrompt) {
     group.tokens += tokens;
     // Messages can carry a user's next instruction alongside tool results.
     const parts = item.content ?? item.parts;
-    if (kind === 'user' || (item.role === 'user' && Array.isArray(parts) && parts.some(part => part?.text))) {
+    if (kind === 'user' || (item.role === 'user' && Array.isArray(parts) &&
+        parts.some(part => part && part.type !== 'tool_result' && !part.functionResponse))) {
       latestUser = group;
     }
     previous = kind;
     return { item, kind, tokens, group };
   });
+  for (let i = 0; i < summaryBoundary; i++) groups[i].turn = 0;
   // A long autonomous tool loop may put the current task before every call.
   if (latestUser) latestUser.pinned = true;
   return { rows, groups };
