@@ -84,7 +84,7 @@ test('concurrent requests are serialized and history does not recount saved atte
   });
 });
 
-test('saved input usage calibrates history growth and ignores an older late response', () =>
+test('a later reservation alone does not discard a successful calibration', () =>
   inState(defaultOptions, async options => {
     const body1 = request('thread:0', [{ role: 'user', content: 'x'.repeat(1200) }]);
     const ctx1 = { protocol: 'responses', options, session: 'session', success: true, state: {} };
@@ -109,12 +109,30 @@ test('saved input usage calibrates history growth and ignores an older late resp
     const [filename] = (await readdir(options.stateDirectory)).filter(name => name.endsWith('.json'));
     const savedAfterLateResponse = JSON.parse(await readFile(path.join(options.stateDirectory, filename), 'utf8'));
     assert.equal(savedAfterLateResponse.attempts, 3);
-    assert.equal(savedAfterLateResponse.inputTokens, 100000);
+    assert.equal(savedAfterLateResponse.inputTokens, 110000);
+    assert.equal(savedAfterLateResponse.sampleAttempt, 2);
 
     await countResponse({ status: 'completed', usage: { input_tokens: 125000 } }, ctx3);
     const saved = JSON.parse(await readFile(path.join(options.stateDirectory, filename), 'utf8'));
     assert.equal(saved.inputTokens, 125000);
+    assert.equal(saved.fullInputTokens, 110000);
     assert.equal(saved.serializedSize, marked3.__magpie_pirten_turn_limit_v1.serializedSize);
+  }));
+
+test('failed requests and late successes cannot replace the newest successful sample', () =>
+  inState(defaultOptions, async options => {
+    const contexts = Array.from({ length: 4 }, () => ({ protocol: 'responses', options }));
+    for (const ctx of contexts) await countRequest(request(), ctx);
+    const read = async () => JSON.parse(await readFile(contexts[0].state.pirtenCounterSample.file, 'utf8'));
+    await countResponse(null, { ...contexts[3], success: false });
+    await countResponse({ ...success, usage: { input_tokens: 300 } }, contexts[2]);
+    const newest = await read();
+    assert.equal(newest.attempts, 4);
+    assert.equal(newest.sampleAttempt, 3);
+    assert.equal(newest.inputTokens, 300);
+    await countResponse({ ...success, usage: { input_tokens: 200 } }, contexts[1]);
+    await countResponse({ ...success, usage: { input_tokens: 100 } }, contexts[0]);
+    assert.deepEqual(await read(), newest);
   }));
 
 test('full history uses its own baseline across incremental, shrinking and locally trimmed inputs', () =>

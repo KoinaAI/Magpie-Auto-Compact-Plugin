@@ -130,6 +130,11 @@ function savedState(file, limit) {
     const saved = JSON.parse(bytes.toString("utf8"));
     if (object(saved) && saved.version === 1 && Number.isSafeInteger(saved.attempts) && saved.attempts >= 0) {
       const state = { attempts: saved.attempts };
+      for (const key of ["sampleAttempt", "fullAttempt"]) {
+        if (Number.isSafeInteger(saved[key]) && saved[key] > 0 && saved[key] <= saved.attempts) {
+          state[key] = saved[key];
+        }
+      }
       if (["signalled", "running", "completed", "failed"].includes(saved.phase)) state.phase = saved.phase;
       if (Number.isSafeInteger(saved.compactSequence) && saved.compactSequence > 0) {
         state.compactSequence = saved.compactSequence;
@@ -289,18 +294,25 @@ export async function onResponse(reply, ctx) {
       if (previous.compactSequence !== sample.compactSequence || previous.phase !== "running") return;
       previous.phase = completed ? "completed" : "failed";
     } else {
-      if (previous.attempts !== sample.attempts) return;
-      if (calibrated) {
+      // Reservations can fail. Order only successful observations, with
+      // independent sequences for cumulative usage and full-history size.
+      if (sample.attempts > previous.attempts) return;
+      const latest = sample.attempts > (previous.sampleAttempt || 0);
+      const latestFull = !sample.incremental && sample.attempts > (previous.fullAttempt || 0);
+      if (!latest && !latestFull) return;
+      if (calibrated && latest) {
+        previous.sampleAttempt = sample.attempts;
         previous.inputTokens = inputTokens;
         previous.serializedSize = sample.serializedSize;
         previous.verified = verified;
-        if (!sample.incremental) {
-          previous.fullInputTokens = inputTokens;
-          previous.fullSize = sample.serializedSize;
-          previous.fullVerified = verified;
-        }
       }
-      if (signalled && !previous.compactSequence) previous.phase = "signalled";
+      if (calibrated && latestFull) {
+        previous.fullAttempt = sample.attempts;
+        previous.fullInputTokens = inputTokens;
+        previous.fullSize = sample.serializedSize;
+        previous.fullVerified = verified;
+      }
+      if (signalled && latest && !previous.compactSequence) previous.phase = "signalled";
     }
     await atomicWrite(sample.file, JSON.stringify({ ...previous, version: 1 }) + "\n", ctx.signal);
   });
