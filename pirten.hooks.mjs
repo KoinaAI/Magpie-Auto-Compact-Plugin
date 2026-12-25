@@ -1,9 +1,9 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import {
-  closeSync, fsyncSync, mkdirSync, openSync, readFileSync, statSync,
+  closeSync, fsyncSync, openSync, readFileSync, statSync,
   unlinkSync, writeFileSync,
 } from "node:fs";
-import { rename } from "node:fs/promises";
+import { mkdir, rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -14,7 +14,6 @@ const MARKER = "__magpie_pirten_turn_limit_v1";
 const DEFAULT_TURN_LIMIT = 78;
 const LOCK_STALE_MS = 10000;
 const LOCK_WAIT_MS = 2000;
-const ready = new Set();
 
 function object(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -34,12 +33,6 @@ function identityOf(body, ctx, providerScope) {
   const contextWindow = id(turn.context_window_id) || window;
   if (!session || !window) return;
   return { key: id(ctx.key?.id), session, thread, window, contextWindow, providerScope, compact };
-}
-
-function ensureDirectory(directory) {
-  if (ready.has(directory)) return;
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  ready.add(directory);
 }
 
 function defaultStateDirectory() {
@@ -210,7 +203,7 @@ export async function onRequest(body, ctx) {
     ? configuredLimit : DEFAULT_TURN_LIMIT;
   const directory = typeof options.stateDirectory === "string" && options.stateDirectory.length
     ? path.resolve(options.stateDirectory) : defaultStateDirectory();
-  ensureDirectory(directory);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
   const rotation = options.rotateIds === true ? await rotationIds(directory, identity, ctx.signal) : undefined;
   if (options.autoCompact === false) {
     return { ...body, [MARKER]: { version: 1, rule, attempts: 0, compact: identity.compact, rotation } };

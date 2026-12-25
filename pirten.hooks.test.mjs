@@ -73,6 +73,16 @@ test('persistent counters recover history, separate windows, and skip compaction
   });
 });
 
+test('a removed state directory is recreated on the next request in the same host', () =>
+  inState(defaultOptions, async options => {
+    const ctx = { protocol: 'responses', options };
+    await countRequest(request(), ctx);
+    await rm(options.stateDirectory, { recursive: true });
+    const marked = await countRequest(request('thread:0', [{ role: 'assistant' }]), ctx);
+    assert.equal(marked.__magpie_pirten_turn_limit_v1.attempts, 2);
+    assert.equal((await readdir(options.stateDirectory)).length, 1);
+  }));
+
 test('concurrent requests are serialized and history does not recount saved attempts', () => {
   return inState(defaultOptions, async options => {
     const context = { protocol: 'responses', agent: 'codex', options, session: 'session' };
