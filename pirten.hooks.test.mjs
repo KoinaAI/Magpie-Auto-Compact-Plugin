@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -81,6 +81,43 @@ test('a removed state directory is recreated on the next request in the same hos
     const marked = await countRequest(request('thread:0', [{ role: 'assistant' }]), ctx);
     assert.equal(marked.__magpie_pirten_turn_limit_v1.attempts, 2);
     assert.equal((await readdir(options.stateDirectory)).length, 1);
+  }));
+
+test('maintenance expires only idle recognized v1 counters and bounds deletions per sweep', () =>
+  inState(defaultOptions, async options => {
+    const directory = options.stateDirectory;
+    const counter = { version: 1, attempts: 3, inputTokens: 120, serializedSize: 100 };
+    const name = index => index.toString(16).padStart(64, '0') + '.json';
+    async function age(filename, data = counter) {
+      const file = path.join(directory, filename);
+      await writeFile(file, JSON.stringify(data));
+      await utimes(file, 1, 1);
+    }
+    const expired = Array.from({ length: 66 }, (_, index) => name(index));
+    for (const filename of expired) await age(filename);
+    await age(name(70), { ...counter, version: 2 });
+    await age(name(71), { ...counter, unrelated: true });
+    await age(name(72), { ...counter, attempts: -1 });
+    await age(name(73));
+    await age(name(73) + '.lock');
+    await writeFile(path.join(directory, name(74)), JSON.stringify(counter));
+    await mkdir(path.join(directory, name(75)));
+    await age('rotation-key');
+    await age('other.json');
+    if (process.platform !== 'win32') await symlink('other.json', path.join(directory, name(76)));
+    const retained = (await readdir(directory)).filter(file => !expired.includes(file));
+    const ctx = { protocol: 'responses', options };
+    await countRequest(request(), ctx);
+    const remaining = async () => (await readdir(directory)).filter(file => expired.includes(file));
+    const deadline = Date.now() + 3000;
+    while ((await remaining()).length > 2 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await countRequest(request(), ctx);
+    assert.equal((await remaining()).length, 2);
+    const files = await readdir(directory);
+    for (const file of retained) assert.ok(files.includes(file), file);
+    assert.ok(files.includes(path.basename(ctx.state.pirtenCounterSample.file)));
   }));
 
 test('concurrent requests are serialized and history does not recount saved attempts', () => {

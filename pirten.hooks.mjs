@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, opendir, readFile, rename, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -11,6 +11,9 @@ const DEFAULT_TURN_LIMIT = 78;
 const LOCK_STALE_MS = 10000;
 // Leave headroom for returning to Magpie's default 1 s hook deadline.
 const STATE_BUDGET_MS = 750;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RETENTION_MS = 90 * DAY_MS;
+let lastSweep;
 
 function object(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -78,6 +81,7 @@ async function withLock(lockPath, budget, callback) {
       break;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
+      if (budget.skipBusy) return;
       try {
         if (await reapStaleLock(lockPath, budget)) continue;
       } catch (statError) {
@@ -144,39 +148,78 @@ async function savedState(file, limit) {
     if (error.code === "ENOENT") return { attempts: 0 };
     throw error;
   }
-  if (bytes.length > 1024) return { attempts: limit };
+  return parseState(bytes) ?? { attempts: limit };
+}
+
+function parseState(bytes, strict = false) {
+  if (bytes.length > 1024) return;
+  let saved;
   try {
-    const saved = JSON.parse(bytes.toString("utf8"));
-    if (object(saved) && saved.version === 1 && Number.isSafeInteger(saved.attempts) && saved.attempts >= 0) {
-      const state = { attempts: saved.attempts };
-      for (const key of ["sampleAttempt", "fullAttempt"]) {
-        if (Number.isSafeInteger(saved[key]) && saved[key] > 0 && saved[key] <= saved.attempts) {
-          state[key] = saved[key];
-        }
-      }
-      if (["signalled", "running", "completed", "failed"].includes(saved.phase)) state.phase = saved.phase;
-      if (Number.isSafeInteger(saved.compactSequence) && saved.compactSequence > 0) {
-        state.compactSequence = saved.compactSequence;
-      }
-      if (Number.isSafeInteger(saved.inputTokens) && saved.inputTokens > 0 &&
-          Number.isSafeInteger(saved.serializedSize) && saved.serializedSize >= 0) {
-        state.inputTokens = saved.inputTokens;
-        state.serializedSize = saved.serializedSize;
-        state.verified = saved.verified === true;
-      }
-      // Older v1 files only have the last sample, which may be a delta.
-      if (Number.isSafeInteger(saved.fullInputTokens) && saved.fullInputTokens > 0 &&
-          Number.isSafeInteger(saved.fullSize) && saved.fullSize > 0) {
-        state.fullInputTokens = saved.fullInputTokens;
-        state.fullSize = saved.fullSize;
-        state.fullVerified = saved.fullVerified === true;
-      }
-      return state;
-    }
+    saved = JSON.parse(bytes.toString("utf8"));
   } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
+    if (error instanceof SyntaxError) return;
+    throw error;
   }
-  return { attempts: limit };
+  if (!object(saved) || saved.version !== 1 || !Number.isSafeInteger(saved.attempts) || saved.attempts < 0) return;
+  const state = { attempts: saved.attempts };
+  for (const key of ["sampleAttempt", "fullAttempt"]) {
+    if (Number.isSafeInteger(saved[key]) && saved[key] > 0 && saved[key] <= saved.attempts) {
+      state[key] = saved[key];
+    }
+  }
+  if (["signalled", "running", "completed", "failed"].includes(saved.phase)) state.phase = saved.phase;
+  if (Number.isSafeInteger(saved.compactSequence) && saved.compactSequence > 0) {
+    state.compactSequence = saved.compactSequence;
+  }
+  if (Number.isSafeInteger(saved.inputTokens) && saved.inputTokens > 0 &&
+      Number.isSafeInteger(saved.serializedSize) && saved.serializedSize >= 0) {
+    state.inputTokens = saved.inputTokens;
+    state.serializedSize = saved.serializedSize;
+    state.verified = saved.verified === true;
+  }
+  // Older v1 files only have the last sample, which may be a delta.
+  if (Number.isSafeInteger(saved.fullInputTokens) && saved.fullInputTokens > 0 &&
+      Number.isSafeInteger(saved.fullSize) && saved.fullSize > 0) {
+    state.fullInputTokens = saved.fullInputTokens;
+    state.fullSize = saved.fullSize;
+    state.fullVerified = saved.fullVerified === true;
+  }
+  // Recovery tolerates optional fields from older files. Cleanup must not
+  // delete files with foreign fields or an unrecognized schema.
+  if (strict && Object.keys(saved).some(key => key !== "version" && saved[key] !== state[key])) return;
+  return state;
+}
+
+async function removeExpiredCounter(file, cutoff) {
+  const before = await lstat(file);
+  if (!before.isFile() || before.mtimeMs >= cutoff || before.size > 1024) return;
+  const budget = { deadline: Date.now() + STATE_BUDGET_MS, skipBusy: true };
+  return withLock(file + ".lock", budget, async () => {
+    // A writer may have published a fresh counter while we acquired the lock.
+    const current = await lstat(file);
+    if (current.dev !== before.dev || current.ino !== before.ino || current.mtimeMs !== before.mtimeMs) return;
+    if (!parseState(await readFile(file), true)) return;
+    checkBudget(budget);
+    await unlink(file);
+    return true;
+  });
+}
+
+async function sweepCounters(directory, activeFile) {
+  const now = Date.now();
+  if (lastSweep?.directory === directory && now - lastSweep.time < DAY_MS) return;
+  lastSweep = { directory, time: now };
+  let examined = 0;
+  let removed = 0;
+  for await (const entry of await opendir(directory)) {
+    // Yield between batches on large installations, off the request path.
+    if (++examined % 64 === 0) await new Promise(resolve => setTimeout(resolve, 25));
+    if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
+    const file = path.join(directory, entry.name);
+    if (file === activeFile) continue;
+    const expired = await removeExpiredCounter(file, now - RETENTION_MS).catch(() => false);
+    if (expired && ++removed >= 64) break;
+  }
 }
 
 function uuidFrom(seed, purpose, scope) {
@@ -286,6 +329,8 @@ export async function onRequest(body, ctx) {
   const mayTrim = !incremental && options.fallbackTrim !== false &&
     (recovery || serializedSize >= tokenLimit(options));
   state.pirtenCounterSample = { file, attempts, serializedSize, compactSequence, incremental, mayTrim, rule };
+  // Maintenance failures must never change the outcome of a request.
+  void sweepCounters(directory, file).catch(() => {});
   return {
     ...body,
     [MARKER]: {

@@ -13,6 +13,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -271,7 +272,10 @@ async function run(root, rotated) {
   const data = path.join(root, 'data');
   const state = path.join(root, 'plugin-state');
   const codexHome = path.join(root, 'codex-home');
-  for (const directory of [home, config, cache, data, codexHome]) mkdirSync(directory, { recursive: true });
+  for (const directory of [home, config, cache, data, codexHome, state]) mkdirSync(directory, { recursive: true });
+  const expired = path.join(state, 'a'.repeat(64) + '.json');
+  writeFileSync(expired, JSON.stringify({ version: 1, attempts: 10 }));
+  utimesSync(expired, 1, 1);
 
   const env = {
     PATH: process.env.PATH,
@@ -439,6 +443,7 @@ async function run(root, rotated) {
     assert.equal(client.toolCalls, rotated ? target - 1 : 0);
     assert.ok(turnEvents.some(event => event.method === 'thread/compacted' ||
       (event.method === 'item/completed' && event.params?.item?.type === 'contextCompaction')));
+    assert.equal(existsSync(expired), false, 'the Bun host must expire the obsolete counter');
     const counterFiles = readdirSync(state).filter(name => name.endsWith('.json'));
     const counterRows = counterFiles.map(name => JSON.parse(readFileSync(path.join(state, name), 'utf8')));
     const counters = counterRows.map(row => row.attempts).sort((a, b) => a - b);
