@@ -385,7 +385,8 @@ async function run(root, rotated) {
     assert.deepEqual(installed.middleware[plugin].hooks.slice().sort(), ['onEvent', 'onProvider', 'onRequest', 'onResponse']);
     assert.equal(installed.middleware[plugin].failures, 0);
     runMagpie(binary, ['plugin', 'options', plugin, JSON.stringify({
-      match: endpoint,
+      // A stale legacy match must never override the first provider rule.
+      match: rotated ? 'http://127.0.0.1:1' : endpoint,
       modelPrefix: PROVIDER + '/',
       providerRules: [{ match: endpoint, modelPrefix: PROVIDER + '/' }],
       autoCompact: true,

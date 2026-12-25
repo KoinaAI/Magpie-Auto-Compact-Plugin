@@ -16,11 +16,12 @@ const SUMMARY_PREFIX = 'Another language model started to solve this problem and
 // when the configured base URL includes /v1 or an explicit default port.
 function origin(value) {
   if (typeof value !== 'string') return;
-  const parts = /^(https?):\/\/(\[[\da-f:]+\]|[a-z\d.-]+)(?::(\d{1,5}))?(?:\/[^?#]*)?$/.exec(value.trim().toLowerCase());
+  const parts = /^(https?):\/\/(\[[\da-f:]+\]|[a-z\d.-]+)(?::(\d{1,5}))?(?:\/[^?#\\\s]*)?$/.exec(value.trim().toLowerCase());
   if (!parts) return;
   const [, scheme, host, port] = parts;
-  const standardPort = scheme === 'https' ? '443' : '80';
-  return scheme + '://' + host + (port && port !== standardPort ? ':' + port : '');
+  const standardPort = scheme === 'https' ? 443 : 80;
+  if (port && (Number(port) < 1 || Number(port) > 65535)) return;
+  return scheme + '://' + host + (port && Number(port) !== standardPort ? ':' + Number(port) : '');
 }
 
 function isTransport(provider) {
@@ -40,13 +41,30 @@ function providerRules(options) {
   return [{ match: options.match ?? DEFAULT_ORIGIN, modelPrefix: options.modelPrefix ?? '' }];
 }
 
+export function transportEndpoint(options) {
+  const match = providerRules(options)[0]?.match;
+  const base = origin(match);
+  if (!base || !(base.startsWith('https://') || /^http:\/\/(127\.0\.0\.1|\[::1\])(:\d+)?$/.test(base))) return;
+  return { match: match.trim(), origin: base };
+}
+
+export function transportModel(value) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name || /[\s,\x00-\x1f\x7f]/.test(name) || ['__proto__', 'constructor', 'prototype'].includes(name)) return;
+  return name;
+}
+
 export function providerRule(model, options = {}) {
   if (typeof model !== 'string' || !model) return;
   const rules = providerRules(options);
   if (Array.isArray(options.transportModels) && options.transportModels.length) {
     const prefix = ['pirten-compact/', 'pirten-compact-plugin/'].find(value => model.startsWith(value));
-    const match = origin(rules[0]?.match);
-    if (prefix && match) return { match, prefix, transport: true };
+    if (prefix) {
+      const endpoint = transportEndpoint(options);
+      const name = model.slice(prefix.length);
+      if (!endpoint || !options.transportModels.some(value => transportModel(value) === name)) return;
+      return { match: endpoint.origin, prefix, transport: true };
+    }
   }
   let selected;
   for (const rule of rules) {

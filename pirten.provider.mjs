@@ -1,13 +1,14 @@
 // Optional OpenCode-compatible provider entry, loaded by Magpie's Bun host.
 // A normal onProvider callback has no access to the outgoing HTTP headers.
+import { transportEndpoint, transportModel } from './pirten.middleware.js';
+
 const ID = 'pirten-compact';
 
-function apiBase(match = 'https://free.pirten.com') {
-  const url = new URL(match);
-  const loopback = url.hostname === '127.0.0.1' || url.hostname === '[::1]';
-  if ((url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) ||
-      url.username || url.password || url.search || url.hash) {
-    throw new Error('transportModels requires an HTTPS API base without credentials, query or fragment');
+function apiBase(options) {
+  const endpoint = transportEndpoint(options);
+  const url = endpoint && new URL(endpoint.match);
+  if (!url || url.origin !== endpoint.origin) {
+    throw new Error('transportModels requires a valid HTTPS API base or loopback HTTP in the first provider rule');
   }
   const base = url.pathname.replace(/\/+$/, '') || '/v1';
   return url.origin + base;
@@ -42,11 +43,10 @@ function requestHeaders(init, key, rotate) {
 export default async function pirtenProvider(_input, options = {}) {
   const names = options?.transportModels;
   if (!Array.isArray(names) || !names.length) return {};
-  const baseURL = apiBase(options.match);
-  const models = Object.fromEntries(names.map(name => {
-    if (typeof name !== 'string' || !name.trim() || ['__proto__', 'constructor', 'prototype'].includes(name)) {
-      throw new Error('transportModels must contain model IDs');
-    }
+  const baseURL = apiBase(options);
+  const models = Object.fromEntries(names.map(value => {
+    const name = transportModel(value);
+    if (!name) throw new Error('transportModels must contain model IDs');
     return [name, { name, tool_call: true, reasoning: true }];
   }));
   return {

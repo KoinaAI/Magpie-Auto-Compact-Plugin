@@ -684,6 +684,31 @@ test('memory and prewarm are excluded while serialized Codex metadata remains us
     assert.notEqual(JSON.parse(outgoing.client_metadata).session_id, 'session');
   }));
 
+test('dedicated routing and login agree on the first rule and the configured model IDs', () =>
+  inState({ match: 'https://stale.example', transportModels: ['  model ', 'vendor/gpt'], providerRules: [
+    { match: 'https://FIRST.example:443/api/v1/' }, { match: 'https://second.example' },
+  ] }, async options => {
+    const plugin = await transport({}, options);
+    const config = { provider: {} };
+    plugin.config(config);
+    assert.equal(config.provider['pirten-compact'].api, 'https://first.example/api/v1');
+    assert.deepEqual(Object.keys(config.provider['pirten-compact'].models), ['model', 'vendor/gpt']);
+    const login = await plugin.auth.methods[0].authorize();
+    assert.equal(login.metadata.baseURL, 'https://first.example/api/v1');
+    const count = model => countRequest({ ...request(), model }, { protocol: 'responses', options });
+    for (const model of ['pirten-compact/model', 'pirten-compact-plugin/vendor/gpt']) {
+      const marked = await count(model);
+      assert.equal(marked.__magpie_pirten_turn_limit_v1.rule.match, 'https://first.example');
+    }
+    assert.equal(await count('pirten-compact/unknown'), undefined);
+    for (const match of ['pirten', 'http://ordinary.example', 'https://first.example?', 'https://a:0']) {
+      await assert.rejects(transport({}, { ...options, providerRules: [{ match }, ...options.providerRules] }));
+    }
+    for (const model of ['__proto__', 'constructor', ' prototype ', 'two names', '', 1]) {
+      await assert.rejects(transport({}, { ...options, transportModels: [model] }), /model IDs/);
+    }
+  }));
+
 test('the optional transport only sends credentials to the API base bound at login', async () => {
   assert.deepEqual(await transport({}, {}), {});
   const options = { transportModels: ['model'] };
