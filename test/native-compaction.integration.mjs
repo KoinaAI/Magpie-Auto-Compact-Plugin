@@ -249,8 +249,7 @@ function runMagpie(binary, args, env, cwd, input) {
 async function run(root, rotated) {
   const target = rotated ? TOOL_REQUESTS : TURN_LIMIT + 2;
   let ordinary = 0;
-  let tokenScenario = false;
-  let retryScenario = false;
+  let scenario = 'turns';
   const plugin = path.join(root, 'plugin');
   const portable = path.join(root, 'portable');
   mkdirSync(portable);
@@ -339,7 +338,20 @@ async function run(root, rotated) {
       }
       if (!row.compact) ordinary++;
       assert.ok(requests.length <= target + 3, 'Unexpected compaction loop');
-      if (retryScenario && row.compact) {
+      const rejectTurn = (scenario === 'http' || scenario === 'sse') && !row.compact && ordinary === 2;
+      if (rejectTurn || (scenario === 'refuse-checkpoint' && row.compact)) {
+        const error = { code: 'session_turn_limit_exceeded', type: 'invalid_request_error', message: 'Turn limit reached' };
+        if (scenario === 'sse') {
+          const event = { type: 'response.failed', response: { status: 'failed', error } };
+          response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          response.end('event: response.failed\ndata: ' + JSON.stringify(event) + '\n\n');
+        } else {
+          response.writeHead(400, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error }));
+        }
+        return;
+      }
+      if (scenario === 'retry' && row.compact) {
         assert.match(body.input.at(-1).content[0].text, /CONTEXT CHECKPOINT COMPACTION/);
         assert.match(JSON.stringify(body.input), /KEEP_CURRENT_TASK/);
         if (requests.filter(item => item.compact).length === 1) {
@@ -352,8 +364,9 @@ async function run(root, rotated) {
       }
       const text = row.compact ? 'SUMMARY_MARKER_' + Math.floor(ordinary / TURN_LIMIT) + ' preserved. Continue.' : 'OK';
       let inputTokens = 10;
-      if (tokenScenario && !row.compact && ordinary <= 2) inputTokens = 179998 + ordinary;
-      if (retryScenario && !row.compact && ordinary === 15) inputTokens = 180000;
+      if (scenario === 'tokens' && !row.compact && ordinary <= 2) inputTokens = 179998 + ordinary;
+      if (scenario === 'retry' && !row.compact && ordinary === 15) inputTokens = 180000;
+      if (scenario === 'refuse-checkpoint' && !row.compact && ordinary === 2) inputTokens = 180000;
       const payload = responseEvents('fixture-' + requests.length, text, rotated && !row.compact && ordinary < target, inputTokens);
       response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Content-Length': Buffer.byteLength(payload) });
       response.end(payload);
@@ -508,14 +521,18 @@ async function run(root, rotated) {
       inputItems: compactions.map(n => [requests[n - 2].inputItems, requests[n].inputItems]),
     }));
     if (!rotated) {
+      async function startScenario(name) {
+        await client.close();
+        ordinary = 0;
+        requests.length = 0;
+        scenario = name;
+        client = new AppServerClient(CODEX_SOURCE, { ...env, CODEX_HOME: cleanClientHome }, baseUrl, PROVIDER);
+        await client.start();
+      }
+
       // Keep the native threshold above the reported input to distinguish
       // our signal from Codex's own automatic compaction.
-      await client.close();
-      ordinary = 0;
-      tokenScenario = true;
-      requests.length = 0;
-      client = new AppServerClient(CODEX_SOURCE, { ...env, CODEX_HOME: cleanClientHome }, baseUrl, PROVIDER);
-      await client.start();
+      await startScenario('tokens');
       const cumulativeTokens = [];
       for (let i = 0; i < 3; i++) {
         const { turn, events } = await client.turn('Check the input threshold. Reply OK.');
@@ -530,13 +547,7 @@ async function run(root, rotated) {
       assert.deepEqual(cumulativeTokens, [180001, 1180001, 1180025]);
       console.log(JSON.stringify({ verified: true, inputTokens: [179999, 180000], compactionRequest: 3, cumulativeTokens }));
 
-      await client.close();
-      ordinary = 0;
-      tokenScenario = false;
-      retryScenario = true;
-      requests.length = 0;
-      client = new AppServerClient(CODEX_SOURCE, { ...env, CODEX_HOME: cleanClientHome }, baseUrl, PROVIDER);
-      await client.start();
+      await startScenario('retry');
       for (let i = 1; i <= 16; i++) {
         const { turn } = await client.turn(i === 15 ? 'KEEP_CURRENT_TASK' : 'Reply OK.');
         assert.deepEqual(errors, []);
@@ -565,6 +576,25 @@ async function run(root, rotated) {
       assert.equal(last.blocks, output.length);
       assert.ok(last.forwardedSize < 180000, 'Oversized log was forwarded: ' + last.forwardedSize + '\n' + gatewayLog);
       console.log(JSON.stringify({ verified: true, blocks: last.blocks, forwardedSize: last.forwardedSize }));
+
+      for (const name of ['http', 'sse', 'refuse-checkpoint']) {
+        await startScenario(name);
+        const refused = name === 'refuse-checkpoint';
+        const statuses = [];
+        for (let i = 0; i < (refused ? 4 : 3); i++) {
+          const { turn } = await client.turn('Continue the original task. Reply OK.');
+          statuses.push(turn.status);
+        }
+        assert.deepEqual(errors, []);
+        assert.deepEqual(statuses, refused ? ['completed', 'completed', 'failed', 'failed'] :
+          ['completed', 'failed', 'completed'], name);
+        assert.deepEqual(requests.map(row => row.compact), [false, false, true, refused], name);
+        if (!refused) {
+          assert.ok(requests[3].lastSummary);
+          assert.notEqual(requests[3].bodyContextWindow, requests[0].bodyContextWindow);
+        }
+        console.log(JSON.stringify({ verified: true, rejection: name, statuses }));
+      }
     }
   } finally {
     if (client) await client.close();
