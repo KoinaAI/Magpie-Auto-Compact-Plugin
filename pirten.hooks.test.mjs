@@ -221,6 +221,54 @@ test('marked full turns can shed an oversized tool log before the first upstream
     }
   }));
 
+test('checkpoint retries reduce old history, retain the task and ignore out-of-order completions', () =>
+  inState(defaultOptions, async options => {
+    const system = { role: 'system', content: 'required' };
+    const task = { role: 'user', content: 'finish the original task' };
+    const history = [system, task, ...Array.from({ length: 12 }, (_, i) => [
+      { type: 'function_call', call_id: String(i), name: 'run', arguments: '{}' },
+      { type: 'function_call_output', call_id: String(i), output: 'result' },
+    ]).flat()];
+    const prompt = { role: 'user', content: [{ type: 'input_text',
+      text: 'You are performing a CONTEXT CHECKPOINT COMPACTION. Summarize.' }] };
+    const compact = request('retry', [...history, prompt]);
+    const context = () => ({ protocol: 'responses', options });
+    const ordinary = context();
+    await countRequest(request('retry', history), ordinary);
+    const current = async () => JSON.parse(await readFile(ordinary.state.pirtenCounterSample.file, 'utf8'));
+    await countResponse({ ...success, usage: { total_tokens: 1000000000 } }, ordinary);
+    assert.equal((await current()).phase, 'signalled');
+
+    const first = context();
+    const marked = await countRequest(compact, first);
+    assert.deepEqual(upstream(marked, options).outgoing, compact);
+    assert.equal((await current()).phase, 'running');
+    await countResponse(null, { ...first, success: false });
+    assert.equal((await current()).phase, 'failed');
+    const retry = context();
+    const next = await countRequest(compact, retry);
+    const { outgoing, ctx } = upstream(next, options);
+    assert.ok(outgoing.input.length < compact.input.length);
+    assert.deepEqual(outgoing.input.slice(0, 2), [system, task]);
+    assert.deepEqual(outgoing.input.slice(-13), compact.input.slice(-13));
+    assert.equal(onResponse({ error: limitError }, { ...ctx, status: 400 }), undefined);
+    assert.deepEqual(upstream(next, { ...options, fallbackTrim: false }).outgoing, compact);
+    for (const extra of [{ previous_response_id: 'old' }, { conversation: 'old' },
+      { input: [{ type: 'compaction' }, ...compact.input] }, { input: [{ type: 'item_reference' }, ...compact.input] }]) {
+      assert.deepEqual(upstream({ ...next, ...extra }, options).outgoing, { ...compact, ...extra });
+    }
+    assert.deepEqual(upstream(next, options, '/v1/responses/compact').outgoing, compact);
+    const last = context();
+    assert.deepEqual(upstream(await countRequest(compact, last), options).outgoing, outgoing);
+    await countResponse(success, last);
+    await countResponse({ status: 'failed' }, retry);
+    const saved = await current();
+    assert.equal(saved.phase, 'completed');
+    assert.equal(saved.attempts, 13);
+    assert.equal(saved.compactSequence, 3);
+    assert.deepEqual(upstream(await countRequest(compact, context()), options).outgoing, compact);
+  }));
+
 test('malformed or unrelated requests do not receive a counter marker', async () => {
   const result = await countRequest(request(), { protocol: 'chat', agent: 'codex', options: defaultOptions, session: 'session' });
   assert.equal(result, undefined);

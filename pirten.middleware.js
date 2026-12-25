@@ -177,13 +177,13 @@ function kindOf(item) {
 
 // A Responses turn can be reasoning, commentary, several parallel calls and
 // several results. Other APIs put the calls inside one assistant message.
-function groupHistory(items) {
+function groupHistory(items, summaryPrompt) {
   const groups = [];
   const calls = new Map();
   let previous;
   let latestUser;
   const rows = items.map(item => {
-    const kind = kindOf(item);
+    const kind = item === summaryPrompt ? 'fixed' : kindOf(item);
     const tokens = estimate(item);
     if (kind === 'fixed') return { item, kind, tokens };
 
@@ -217,7 +217,7 @@ function groupHistory(items) {
 
 // Replay crossings rather than sliding a window on every request. The same
 // prefix stays compacted as new turns arrive, until the next crossing.
-function plan(groups, fixedTokens, options) {
+function plan(groups, fixedTokens, options, recovery) {
   const turnLimit = threshold(options.turnLimit ?? options.turnThreshold, 78, 80);
   const tokenLimit = threshold(options.tokenLimit ?? options.tokenThreshold, 180000, 200000);
   let start = 0;
@@ -229,10 +229,12 @@ function plan(groups, fixedTokens, options) {
     turns += group.turn;
     if (!group.pinned) tokens += group.tokens;
     const reserve = start ? EXCERPT_CHARS : 0;
-    if (turns < turnLimit && fixedTokens + tokens + reserve < tokenLimit) continue;
+    const retry = recovery && !triggered && i === groups.length - 1;
+    if (!retry && turns < turnLimit && fixedTokens + tokens + reserve < tokenLimit) continue;
     triggered = true;
+    const keepTurns = retry ? Math.min(KEEP_TURNS, Math.floor(turns / 2)) : KEEP_TURNS;
     const target = Math.max(0, Math.min(KEEP_TOKENS, tokenLimit - fixedTokens - EXCERPT_CHARS));
-    while (start < i && (turns > KEEP_TURNS || tokens > target)) {
+    while (start < i && (turns > keepTurns || tokens > target)) {
       const old = groups[start++];
       turns -= old.turn;
       if (old.pinned) continue;
@@ -374,35 +376,41 @@ export function onProvider(body, ctx) {
     // full requests which could already exceed the upstream input window.
     const limit = threshold(options.tokenLimit ?? options.tokenThreshold, 180000, 200000);
     const oversized = !native.compact && native.serializedSize >= limit;
-    if ((options.autoCompact !== false && !oversized) || options.fallbackTrim === false) {
+    if ((options.autoCompact !== false && !oversized && !native.recovery) || options.fallbackTrim === false) {
       return body === originalBody ? undefined : body;
     }
     if (options.autoCompact !== false) {
-      return trimHistory(body, ctx, options) ?? (body === originalBody ? undefined : body);
+      return trimHistory(body, ctx, options, native.recovery) ?? (body === originalBody ? undefined : body);
     }
   }
   if (options.fallbackTrim === false) return;
   return trimHistory(body, ctx, options);
 }
 
-function trimHistory(body, ctx, options) {
-  if (ctx.protocol === 'responses') {
-    const kind = turnMetadata(body).request_kind;
-    if ((kind && kind !== 'turn') || isCompactionRequest(body, ctx.path)) return;
-  }
+function trimHistory(body, ctx, options, recovery = false) {
   const key = HISTORY_KEYS[ctx.protocol];
   const history = body?.[key];
   if (!Array.isArray(history) || !history.length) return;
-  if (ctx.protocol === 'responses' && (body.previous_response_id || body.conversation ||
-      /\/compact\/?$/.test(ctx.path || '') || history.some(item => item?.type === 'compaction_trigger' || item?.type === 'item_reference'))) return;
   if (history.some(item => !item || typeof item !== 'object' || Array.isArray(item))) return;
+  let summaryPrompt;
+  if (ctx.protocol === 'responses') {
+    if (body.previous_response_id || body.conversation || /\/compact\/?(?:\?|$)/.test(ctx.path || '') ||
+        history.some(item => ['compaction', 'compaction_trigger', 'compaction_summary', 'item_reference'].includes(item.type))) return;
+    const kind = turnMetadata(body).request_kind;
+    if (isCompactionRequest(body, ctx.path)) {
+      // Only Codex's full, textual checkpoint request is safe to shorten.
+      const last = history[history.length - 1];
+      if (!recovery || last.role !== 'user' || !COMPACT_PROMPTS.some(prefix => startsWithText(last.content, prefix))) return;
+      summaryPrompt = last;
+    } else if (kind && kind !== 'turn') return;
+  }
 
-  const { rows, groups } = groupHistory(history);
+  const { rows, groups } = groupHistory(history, summaryPrompt);
   let fixedTokens = estimate({ ...body, [key]: [] });
   for (const row of rows) {
     if (!row.group || row.group.pinned) fixedTokens += row.tokens;
   }
-  const { triggered, tokens, tokenLimit } = plan(groups, fixedTokens, options);
+  const { triggered, tokens, tokenLimit } = plan(groups, fixedTokens, options, recovery);
   if (!triggered) return;
 
   const removed = rows.filter(row => row.group?.removed);
@@ -491,13 +499,15 @@ function turnLimitReached(response, state, options) {
     (Number.isSafeInteger(reported) && reported >= tokenLimit) || state.estimatedTokens >= tokenLimit;
 }
 
+export function signalTokens(options) {
+  return Number.isSafeInteger(options?.signalTokens) && options.signalTokens > 0 ? options.signalTokens : 1000000000;
+}
+
 function signalledResponse(response, ctx) {
   const state = ctx.state?.[TURN_STATE];
   if (!state || state.attempts < 1 || !turnLimitReached(response, state, ctx.options || {})) return;
   const usage = response.usage && typeof response.usage === 'object' ? response.usage : {};
-  const signal = Number.isSafeInteger(ctx.options?.signalTokens) && ctx.options.signalTokens > 0
-    ? ctx.options.signalTokens
-    : 1000000000;
+  const signal = signalTokens(ctx.options);
   return {
     ...response,
     usage: {

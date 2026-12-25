@@ -6,7 +6,7 @@ import {
 import { rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { estimateTokens, historyUsage, isCompactionRequest, turnMetadata } from "./pirten.middleware.js";
+import { estimateTokens, historyUsage, isCompactionRequest, signalTokens, turnMetadata } from "./pirten.middleware.js";
 
 const MARKER = "__magpie_pirten_turn_limit_v1";
 const DEFAULT_TURN_LIMIT = 78;
@@ -157,6 +157,10 @@ function savedState(file, limit) {
     const saved = JSON.parse(bytes.toString("utf8"));
     if (object(saved) && saved.version === 1 && Number.isSafeInteger(saved.attempts) && saved.attempts >= 0) {
       const state = { attempts: saved.attempts };
+      if (["signalled", "running", "completed", "failed"].includes(saved.phase)) state.phase = saved.phase;
+      if (Number.isSafeInteger(saved.compactSequence) && saved.compactSequence > 0) {
+        state.compactSequence = saved.compactSequence;
+      }
       if (Number.isSafeInteger(saved.inputTokens) && saved.inputTokens > 0 &&
           Number.isSafeInteger(saved.serializedSize) && saved.serializedSize >= 0) {
         state.inputTokens = saved.inputTokens;
@@ -221,11 +225,23 @@ export async function onRequest(body, ctx) {
   ])).digest("hex");
   const file = path.join(directory, key + ".json");
   const usage = identity.compact ? { modelItems: 0 } : historyUsage(body);
-  const serializedSize = estimateTokens(body);
+  const serializedSize = identity.compact ? 0 : estimateTokens(body);
   let estimatedTokens = serializedSize;
+  let compactSequence;
+  let recovery = false;
   const attempts = await withLock(file + ".lock", ctx.signal, async () => {
     const previous = savedState(file, limit);
-    if (identity.compact) return previous.attempts;
+    recovery = previous.phase === "failed";
+    if (identity.compact) {
+      // The host delivers completion asynchronously. A retried checkpoint
+      // can arrive before the failure callback for the preceding attempt.
+      recovery ||= previous.phase === "running";
+      compactSequence = (previous.compactSequence || 0) + 1;
+      await atomicWrite(file, JSON.stringify({
+        ...previous, version: 1, phase: "running", compactSequence,
+      }) + "\n", ctx.signal);
+      return previous.attempts;
+    }
     if (previous.inputTokens !== undefined) {
       estimatedTokens = body.previous_response_id || body.conversation
         ? previous.inputTokens + serializedSize
@@ -237,19 +253,18 @@ export async function onRequest(body, ctx) {
     return next;
   });
   const rotation = options.rotateIds === true ? await rotationIds(directory, identity, ctx.signal) : undefined;
-  if (!identity.compact) {
-    const state = ctx.state || (ctx.state = {});
-    state.pirtenCounterSample = { file, attempts, serializedSize };
-  }
+  const state = ctx.state || (ctx.state = {});
+  state.pirtenCounterSample = { file, attempts, serializedSize, compactSequence };
   return {
     ...body,
     [MARKER]: {
       version: 1,
       attempts,
       modelItems: usage.modelItems,
-      estimatedTokens: identity.compact ? 0 : estimatedTokens,
-      serializedSize: identity.compact ? 0 : serializedSize,
+      estimatedTokens,
+      serializedSize,
       compact: identity.compact,
+      recovery,
       rotation,
     },
   };
@@ -257,15 +272,25 @@ export async function onRequest(body, ctx) {
 
 export async function onResponse(reply, ctx) {
   const sample = ctx.state?.pirtenCounterSample;
+  if (!sample) return;
+  const completed = ctx.success !== false && reply && !reply.error && (!reply.status || reply.status === "completed");
   const inputTokens = reply?.usage?.input_tokens;
-  if (!sample || ctx.success === false || reply?.error ||
-      (reply?.status && reply.status !== "completed") || !Number.isSafeInteger(inputTokens) || inputTokens < 1) return;
+  const calibrated = completed && Number.isSafeInteger(inputTokens) && inputTokens > 0;
+  const signalled = completed && reply.usage?.total_tokens >= signalTokens(ctx.options);
+  if (!sample.compactSequence && !calibrated && !signalled) return;
   await withLock(sample.file + ".lock", ctx.signal, async () => {
     const previous = savedState(sample.file, Number.MAX_SAFE_INTEGER);
-    if (previous.attempts !== sample.attempts) return;
-    await atomicWrite(sample.file, JSON.stringify({
-      ...previous, version: 1, inputTokens, serializedSize: sample.serializedSize,
-    }) + "\n", ctx.signal);
+    if (sample.compactSequence) {
+      if (previous.compactSequence !== sample.compactSequence || previous.phase !== "running") return;
+      previous.phase = completed ? "completed" : "failed";
+    } else {
+      if (previous.attempts !== sample.attempts) return;
+      if (calibrated) {
+        previous.inputTokens = inputTokens;
+        previous.serializedSize = sample.serializedSize;
+      }
+      if (signalled && !previous.compactSequence) previous.phase = "signalled";
+    }
+    await atomicWrite(sample.file, JSON.stringify({ ...previous, version: 1 }) + "\n", ctx.signal);
   });
 }
-
