@@ -54,6 +54,10 @@ function threshold(value, min, max) {
   return Number.isSafeInteger(value) && value >= min && value <= max ? value : min;
 }
 
+export function tokenLimit(options) {
+  return threshold(options.tokenLimit ?? options.tokenThreshold, 180000, 200000);
+}
+
 // Count serialized fields too (tool definitions, instructions, argument JSON).
 // Approximate ASCII code/logs at 3 chars/token, non-ASCII at 1 UTF-16 unit/token.
 function estimate(value) {
@@ -374,7 +378,7 @@ export function onProvider(body, ctx) {
     }
     // The client can only be signalled after a successful response. Protect
     // full requests which could already exceed the upstream input window.
-    const limit = threshold(options.tokenLimit ?? options.tokenThreshold, 180000, 200000);
+    const limit = tokenLimit(options);
     const oversized = !native.compact && native.serializedSize >= limit;
     if ((options.autoCompact !== false && !oversized && !native.recovery) || options.fallbackTrim === false) {
       return body === originalBody ? undefined : body;
@@ -491,12 +495,15 @@ function turnLimitReached(response, state, options) {
   const turnLimit = threshold(options.turnLimit ?? options.turnThreshold, 78, 80);
   const itemLimit = Number.isSafeInteger(options.modelItemLimit) && options.modelItemLimit > 0
     ? options.modelItemLimit : 0;
-  const tokenLimit = threshold(options.tokenLimit ?? options.tokenThreshold, 180000, 200000);
+  const limit = tokenLimit(options);
   const responseItems = itemLimit ? historyUsage({ input: response.output }).modelItems : 0;
   const reported = response.usage?.input_tokens;
+  // Prefer the measurement for this reply to extrapolation from earlier
+  // requests. A locally oversized history still needs a native checkpoint.
+  const measured = Number.isSafeInteger(reported) && reported > 0;
   return state.attempts >= turnLimit ||
     (itemLimit > 0 && state.modelItems + responseItems >= itemLimit) ||
-    (Number.isSafeInteger(reported) && reported >= tokenLimit) || state.estimatedTokens >= tokenLimit;
+    state.serializedSize >= limit || (measured ? reported : state.estimatedTokens) >= limit;
 }
 
 export function signalTokens(options) {

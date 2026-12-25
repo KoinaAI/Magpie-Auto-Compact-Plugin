@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -115,6 +115,42 @@ test('saved input usage calibrates history growth and ignores an older late resp
     const saved = JSON.parse(await readFile(path.join(options.stateDirectory, filename), 'utf8'));
     assert.equal(saved.inputTokens, 125000);
     assert.equal(saved.serializedSize, marked3.__magpie_pirten_turn_limit_v1.serializedSize);
+  }));
+
+test('full history uses its own baseline across incremental, shrinking and locally trimmed inputs', () =>
+  inState(defaultOptions, async options => {
+    for (const key of ['previous_response_id', 'conversation']) {
+      const sample = async (size, usage, extra = {}) => {
+        const body = { ...request(key, [{ role: 'user', content: 'x'.repeat(size) }]), ...extra };
+        const ctx = { protocol: 'responses', options };
+        const marked = await countRequest(body, ctx);
+        const { ctx: route } = upstream(marked, options);
+        const reply = { ...success, usage: { input_tokens: usage } };
+        const changed = onResponse(reply, { ...route, status: 200 });
+        await countResponse(changed || reply, ctx);
+        return { ...marked.__magpie_pirten_turn_limit_v1, changed, file: ctx.state.pirtenCounterSample.file };
+      };
+      const initial = await sample(300000, 100000);
+      const delta = await sample(10, 100020, { [key]: 'previous' });
+      assert.equal(delta.estimatedTokens, 100000 + delta.serializedSize);
+      const full = await sample(300120, 100040);
+      assert.equal(full.estimatedTokens, 100000 + full.serializedSize - initial.serializedSize);
+      assert.equal(full.changed, undefined);
+      const shorter = await sample(30, 179999);
+      assert.equal(shorter.estimatedTokens, shorter.serializedSize);
+      const measured = await sample(90, 200);
+      assert.ok(measured.estimatedTokens > 180000);
+      assert.equal(measured.changed, undefined);
+      const large = await sample(600000, 300);
+      assert.ok(large.changed);
+      const saved = JSON.parse(await readFile(initial.file, 'utf8'));
+      assert.equal(saved.fullInputTokens, 200);
+      assert.equal(saved.fullSize, measured.serializedSize);
+      await writeFile(initial.file, JSON.stringify({ version: 1, attempts: 8, inputTokens: 179000, serializedSize: 10 }));
+      const legacy = await sample(300000, 100000);
+      assert.equal(legacy.attempts, 9);
+      assert.equal(legacy.estimatedTokens, legacy.serializedSize);
+    }
   }));
 
 test('default durable state follows Magpie user configuration instead of the plugin folder', async () => {

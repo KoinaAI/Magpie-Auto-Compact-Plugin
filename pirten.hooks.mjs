@@ -6,7 +6,7 @@ import {
 import { rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { estimateTokens, historyUsage, isCompactionRequest, signalTokens, turnMetadata } from "./pirten.middleware.js";
+import { estimateTokens, historyUsage, isCompactionRequest, signalTokens, tokenLimit, turnMetadata } from "./pirten.middleware.js";
 
 const MARKER = "__magpie_pirten_turn_limit_v1";
 const DEFAULT_TURN_LIMIT = 78;
@@ -166,6 +166,12 @@ function savedState(file, limit) {
         state.inputTokens = saved.inputTokens;
         state.serializedSize = saved.serializedSize;
       }
+      // Older v1 files only have the last sample, which may be a delta.
+      if (Number.isSafeInteger(saved.fullInputTokens) && saved.fullInputTokens > 0 &&
+          Number.isSafeInteger(saved.fullSize) && saved.fullSize > 0) {
+        state.fullInputTokens = saved.fullInputTokens;
+        state.fullSize = saved.fullSize;
+      }
       return state;
     }
   } catch (error) {
@@ -226,6 +232,7 @@ export async function onRequest(body, ctx) {
   const file = path.join(directory, key + ".json");
   const usage = identity.compact ? { modelItems: 0 } : historyUsage(body);
   const serializedSize = identity.compact ? 0 : estimateTokens(body);
+  const incremental = Boolean(body.previous_response_id || body.conversation);
   let estimatedTokens = serializedSize;
   let compactSequence;
   let recovery = false;
@@ -242,10 +249,10 @@ export async function onRequest(body, ctx) {
       }) + "\n", ctx.signal);
       return previous.attempts;
     }
-    if (previous.inputTokens !== undefined) {
-      estimatedTokens = body.previous_response_id || body.conversation
-        ? previous.inputTokens + serializedSize
-        : previous.inputTokens + Math.max(0, serializedSize - previous.serializedSize);
+    if (incremental) {
+      estimatedTokens += previous.inputTokens || 0;
+    } else if (previous.fullSize && serializedSize >= previous.fullSize) {
+      estimatedTokens = previous.fullInputTokens + (serializedSize - previous.fullSize);
     }
     const recovered = options.historyRecovery === false ? 0 : usage.replies;
     const next = Math.min(Number.MAX_SAFE_INTEGER, Math.max(previous.attempts, recovered) + 1);
@@ -254,7 +261,11 @@ export async function onRequest(body, ctx) {
   });
   const rotation = options.rotateIds === true ? await rotationIds(directory, identity, ctx.signal) : undefined;
   const state = ctx.state || (ctx.state = {});
-  state.pirtenCounterSample = { file, attempts, serializedSize, compactSequence };
+  // The asynchronous hook sees the pre-routing body, not onProvider's
+  // trimmed history. Never pair its original size with a shortened prompt.
+  const mayTrim = !incremental && options.fallbackTrim !== false &&
+    (recovery || options.autoCompact === false || serializedSize >= tokenLimit(options));
+  state.pirtenCounterSample = { file, attempts, serializedSize, compactSequence, incremental, mayTrim };
   return {
     ...body,
     [MARKER]: {
@@ -275,7 +286,7 @@ export async function onResponse(reply, ctx) {
   if (!sample) return;
   const completed = ctx.success !== false && reply && !reply.error && (!reply.status || reply.status === "completed");
   const inputTokens = reply?.usage?.input_tokens;
-  const calibrated = completed && Number.isSafeInteger(inputTokens) && inputTokens > 0;
+  const calibrated = completed && !sample.mayTrim && Number.isSafeInteger(inputTokens) && inputTokens > 0;
   const signalled = completed && reply.usage?.total_tokens >= signalTokens(ctx.options);
   if (!sample.compactSequence && !calibrated && !signalled) return;
   await withLock(sample.file + ".lock", ctx.signal, async () => {
@@ -288,6 +299,10 @@ export async function onResponse(reply, ctx) {
       if (calibrated) {
         previous.inputTokens = inputTokens;
         previous.serializedSize = sample.serializedSize;
+        if (!sample.incremental) {
+          previous.fullInputTokens = inputTokens;
+          previous.fullSize = sample.serializedSize;
+        }
       }
       if (signalled && !previous.compactSequence) previous.phase = "signalled";
     }
