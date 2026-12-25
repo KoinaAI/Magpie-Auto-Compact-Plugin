@@ -97,7 +97,7 @@ export function tokenLimit(options = {}) {
 
 // Count serialized fields too (tool definitions, instructions, argument JSON).
 // Approximate ASCII code/logs at 3 chars/token, non-ASCII at 1 UTF-16 unit/token.
-function estimate(value) {
+function serializedUnits(value) {
   // Base64 bytes are not prompt text. Use a coarse per-attachment allowance.
   let media = 0;
   const serialized = JSON.stringify(value, function (key, field) {
@@ -111,7 +111,11 @@ function estimate(value) {
   });
   const text = serialized === undefined ? "" : serialized;
   const ascii = text.replace(/[^\x00-\x7f]+/g, '').length;
-  return media + Math.ceil(ascii / 3) + text.length - ascii;
+  return 3 * (media + text.length - ascii) + ascii;
+}
+
+function estimate(value) {
+  return Math.ceil(serializedUnits(value) / 3);
 }
 
 export function estimateTokens(value) {
@@ -227,7 +231,8 @@ function groupHistory(items, summaryPrompt) {
     const summary = isSummary(item);
     if (summary) summaryBoundary = groups.length;
     const kind = item === summaryPrompt || summary ? 'fixed' : kindOf(item);
-    const tokens = estimate(item);
+    // Include the item separator when budgeting the serialized array.
+    const tokens = Math.ceil((serializedUnits(item) + 1) / 3);
     if (kind === 'fixed') {
       if (item.role || summary) previous = undefined;
       return { item, kind, tokens };
@@ -290,7 +295,7 @@ function plan(groups, fixedTokens, options, recovery) {
       tokens -= old.tokens;
     }
   }
-  return { triggered, tokens: fixedTokens + tokens, tokenLimit };
+  return { triggered, tokenLimit };
 }
 
 function clip(text, limit) {
@@ -389,24 +394,55 @@ function mapResultText(item, transform) {
   return item;
 }
 
-// A single recent tool response may be bigger than the entire window. Share
-// one budget across all text parts, including multiple parallel results.
-function shrinkResults(rows, excess) {
-  const results = rows.filter(row => !row.group?.removed && row.kind === 'result');
-  let chars = 0;
-  let tokens = 0;
-  for (const row of results) {
-    mapResultText(row.item, text => {
-      chars += text.length;
-      tokens += estimate(text);
-      return text;
+function clipResult(text, cost, allowance) {
+  if (cost <= allowance) return text;
+  // A mixed log can have more expensive text at its ends than in the
+  // middle. Account for JSON escaping and the omission marker as well.
+  let length = Math.floor(text.length * allowance / cost);
+  while (length >= 12) {
+    const clipped = clip(text, length);
+    const units = serializedUnits(clipped) - 2;
+    if (units <= allowance) return clipped;
+    length = Math.floor(length * Math.min(0.95, allowance / units));
+  }
+  if (allowance >= 3) return '…';
+  return allowance ? '.' : '';
+}
+
+// Measure the actual skeleton with all media, call IDs, text block wrappers
+// and protected prompts present. Allocate the remainder in thirds of a token.
+function fitResults(body, key, limit, note) {
+  const costs = [];
+  let total = 0;
+  const empty = body[key].map(item => {
+    if (kindOf(item) !== 'result') return item;
+    return mapResultText(item, text => {
+      const units = serializedUnits(text) - 2; // Exclude JSON string quotes.
+      costs.push(units);
+      total += units;
+      return '';
     });
+  });
+  const maximum = (limit - 1) * 3;
+  let fixed = serializedUnits({ ...body, [key]: empty });
+  if (fixed >= maximum && note) {
+    empty.splice(empty.indexOf(note), 1);
+    body[key] = body[key].filter(item => item !== note);
+    fixed = serializedUnits({ ...body, [key]: empty });
   }
-  const budget = Math.max(512, Math.min(KEEP_TOKENS, tokens - excess - EXCERPT_CHARS));
-  if (chars <= budget) return false;
-  for (const row of results) {
-    row.item = mapResultText(row.item, text => clip(text, Math.max(128, Math.floor(budget * text.length / chars))));
-  }
+  // If the protected input alone is too large, even an empty result would
+  // be rejected. Keep the tool evidence instead of erasing it for no gain.
+  if (!total || fixed > maximum || fixed + total <= maximum) return false;
+  const budget = Math.min(KEEP_TOKENS * 3, maximum - fixed);
+  let index = 0;
+  body[key] = body[key].map(item => {
+    if (kindOf(item) !== 'result') return item;
+    return mapResultText(item, text => {
+      const cost = costs[index++];
+      return clipResult(text, cost, Math.floor(budget * cost / total));
+    });
+  });
+  if (estimate(body) >= limit) body[key] = empty;
   return true;
 }
 
@@ -451,16 +487,13 @@ function trimHistory(body, ctx, options, recovery = false) {
   for (const row of rows) {
     if (!row.group || row.group.pinned) fixedTokens += row.tokens;
   }
-  const { triggered, tokens, tokenLimit } = plan(groups, fixedTokens, options, recovery);
+  const { triggered, tokenLimit } = plan(groups, fixedTokens, options, recovery);
   if (!triggered) return;
 
   const removed = rows.filter(row => row.group?.removed);
   const removedTokens = removed.reduce((sum, row) => sum + row.tokens, 0);
   const text = summary(removed, removedTokens);
   const note = text && summaryItem(ctx.protocol, text);
-  const remaining = tokens + (note ? estimate(note) : 0);
-  const shortened = remaining >= tokenLimit && shrinkResults(rows, remaining - tokenLimit);
-  if (!removed.length && !shortened) return;
   const compacted = [];
   for (const row of rows) {
     if (row.group?.removed) {
@@ -469,7 +502,9 @@ function trimHistory(body, ctx, options, recovery = false) {
       compacted.push(row.item);
     }
   }
-  return { ...body, [key]: compacted };
+  const result = { ...body, [key]: compacted };
+  const shortened = estimate(result) >= tokenLimit && fitResults(result, key, tokenLimit, note);
+  if (removed.length || shortened) return result;
 }
 
 function rotateMetadataValue(value, rotation, client = false) {

@@ -265,7 +265,7 @@ test('marked full turns can shed an oversized tool log before the first upstream
     ];
     const marked = await countRequest(request('big', input), { protocol: 'responses', options });
     const { ctx, outgoing } = upstream(marked, options);
-    assert.ok(outgoing.input[2].output.length <= 60000);
+    assert.ok(outgoing.input[2].output.length <= 180000);
     assert.deepEqual(outgoing.input.slice(0, 2), input.slice(0, 2));
     assert.equal(input[2].output.length, 600000);
     assert.ok(onResponse(success, { ...ctx, status: 200 }));

@@ -17,6 +17,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { estimateTokens } from '../pirten.middleware.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 function executable(name, configured, fallback) {
@@ -328,6 +329,10 @@ async function run(root, rotated) {
         console.log(request.url, row);
       }
       requests.push(row);
+      if (body.input?.at(-1)?.call_id === 'multipart-log') {
+        row.forwardedSize = estimateTokens(body);
+        row.blocks = body.input.at(-1).output.length;
+      }
       if (!row.compact) ordinary++;
       assert.ok(requests.length <= target + 3, 'Unexpected compaction loop');
       if (retryScenario && row.compact) {
@@ -533,6 +538,23 @@ async function run(root, rotated) {
       assert.ok(requests.at(-1).lastSummary);
       assert.notEqual(requests.at(-1).bodyContextWindow, requests[0].bodyContextWindow);
       console.log(JSON.stringify({ verified: true, checkpointRetry: checkpoints.map(row => row.inputItems) }));
+
+      const output = Array.from({ length: 1500 }, () => ({ type: 'input_text', text: '字'.repeat(140) }));
+      const large = await fetch(baseUrl + '/responses', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: PROVIDER + '/' + MODEL, stream: true,
+          client_metadata: { session_id: 'budget-test', 'x-codex-window-id': 'budget-test:0' },
+          input: [{ role: 'user', content: 'Summarize the log' },
+            { type: 'function_call', name: 'log', arguments: '{}', call_id: 'multipart-log' },
+            { type: 'function_call_output', call_id: 'multipart-log', output }] }),
+      });
+      await large.arrayBuffer();
+      assert.equal(large.status, 200);
+      const last = requests.at(-1);
+      assert.equal(last.markerLeaked, false);
+      assert.equal(last.blocks, output.length);
+      assert.ok(last.forwardedSize < 180000, 'Oversized log was forwarded: ' + last.forwardedSize + '\n' + gatewayLog);
+      console.log(JSON.stringify({ verified: true, blocks: last.blocks, forwardedSize: last.forwardedSize }));
     }
   } finally {
     if (client) await client.close();

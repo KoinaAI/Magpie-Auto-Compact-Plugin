@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { historyUsage, onProvider } from './pirten.middleware.js';
+import { estimateTokens, historyUsage, onProvider } from './pirten.middleware.js';
 
 const provider = { id: 'pirten', origin: 'https://free.pirten.com' };
 const ctx = { protocol: 'responses', path: '/v1/responses', provider };
@@ -163,14 +163,43 @@ test('oversize current tool output keeps both ends, call ID, images and Unicode'
   assert.equal(reply.output[1].text, output);
 });
 
-test('a multipart log shares the budget across all blocks', () => {
+test('a multipart ASCII log can retain three characters per token', () => {
   const output = Array.from({ length: 12 }, () => ({ type: 'input_text', text: 'x'.repeat(50000) }));
   const input = [task, { type: 'function_call', name: 'run', arguments: '{}', call_id: 'x' },
     { type: 'function_call_output', call_id: 'x', output }];
   const result = onProvider({ input }, ctx);
   assert.equal(result.input.at(-1).output.length, 12);
-  assert.ok(JSON.stringify(result).length < 61000);
+  assert.ok(JSON.stringify(result).length > 170000);
+  assert.ok(estimateTokens(result) < 61000);
   assert.equal(onProvider(result, ctx), undefined);
+});
+
+test('thousands of tool blocks share one serialized budget including escaped text and media', () => {
+  const image = { type: 'input_image', image_url: 'data:image/png;base64,' + 'A'.repeat(60000) };
+  for (const text of ['字'.repeat(140), '🙂'.repeat(20) + '\n\t'.repeat(120) + '🙂'.repeat(20)]) {
+    const blocks = Array.from({ length: 1500 }, () => ({ type: 'input_text', text }));
+    const body = { instructions: '指'.repeat(135000), input: [task,
+      { type: 'function_call', call_id: 'log', name: 'run', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'log', output: [...blocks, image] }] };
+    const result = onProvider(body, ctx);
+    assert.ok(estimateTokens(result) < 180000);
+    assert.equal(result.instructions, body.instructions);
+    assert.equal(result.input[0], task);
+    assert.equal(result.input[2].call_id, 'log');
+    assert.equal(result.input[2].output.at(-1), image);
+    assert.equal(result.input[2].output.length, 1501);
+    assert.ok(result.input[2].output.slice(0, -1).every(part => Buffer.from(part.text).toString() === part.text));
+    assert.equal(body.input[2].output[0].text, text);
+    assert.equal(onProvider(result, ctx), undefined);
+  }
+});
+
+test('protected input that exceeds the entire budget is preserved', () => {
+  const body = { input: [{ role: 'user', content: '字'.repeat(200000) }] };
+  assert.equal(onProvider(body, ctx), undefined);
+  body.input.push({ type: 'function_call', call_id: 'a' },
+    { type: 'function_call_output', call_id: 'a', output: 'important result' });
+  assert.equal(onProvider(body, ctx), undefined);
 });
 
 test('Chat, Anthropic and Gemini use their own user and tool message shapes', () => {
