@@ -14,8 +14,7 @@
     stateDirectory: '',
   });
 
-  function safeInteger(value, minimum, maximum, fallback) {
-    const number = Number(value);
+  function safeInteger(number, minimum, maximum, fallback) {
     if (!Number.isSafeInteger(number) || number < minimum || (maximum && number > maximum)) return fallback;
     return number;
   }

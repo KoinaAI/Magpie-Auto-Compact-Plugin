@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import vm from 'node:vm';
-import { providerRule } from './pirten.middleware.js';
+import { DEFAULT_ORIGIN, modelItemLimit, providerRule, signalTokens, tokenLimit, turnLimit } from './pirten.middleware.js';
 import transport from './pirten.provider.mjs';
 
 const root = import.meta.dirname;
@@ -226,11 +226,44 @@ test('Magpie page manifest and shipped assets follow the official page contract'
   assert.match(html, /magpie/);
 });
 
-test('page config normalizes thresholds, provider rules and model names', async () => {
+async function pageConfig() {
   const source = await readFile(path.join(root, 'page/config.js'), 'utf8');
   const context = { globalThis: {} };
   vm.runInNewContext(source, context);
-  const config = context.globalThis.PirtenPageConfig;
+  return context.globalThis.PirtenPageConfig;
+}
+
+test('manifest, page and gateway agree on defaults, boundaries and legacy thresholds', async () => {
+  const config = await pageConfig();
+  const { magpie } = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+  const { providerRules, ...defaults } = config.defaults;
+  assert.deepEqual(JSON.parse(JSON.stringify(defaults)), magpie.options);
+  assert.equal(defaults.match, DEFAULT_ORIGIN);
+  assert.deepEqual(providerRule('pirten/gpt', { providerRules }), providerRule('pirten/gpt', magpie.options));
+  for (const [key, read, min, max] of [
+    ['turnLimit', turnLimit, 78, 80], ['tokenLimit', tokenLimit, 180000, 200000],
+    ['modelItemLimit', modelItemLimit, 0, 100000], ['signalTokens', signalTokens, 1, Number.MAX_SAFE_INTEGER],
+  ]) {
+    assert.equal(read(), defaults[key]);
+    for (const value of [min, max, min - 1, max + 1, 1.5, true, String(max)]) {
+      const options = { [key]: value };
+      const expected = value === min || value === max ? value : defaults[key];
+      assert.equal(read(options), expected, key);
+      assert.equal(config.normalize(options)[key], expected, key);
+    }
+  }
+  const legacy = { turnThreshold: 80, tokenThreshold: 200000 };
+  const current = { ...legacy, turnLimit: 79, tokenLimit: 190000 };
+  for (const options of [legacy, current]) {
+    assert.equal(turnLimit(options), options.turnLimit ?? 80);
+    assert.equal(tokenLimit(options), options.tokenLimit ?? 200000);
+    assert.equal(config.normalize(options).turnLimit, turnLimit(options));
+    assert.equal(config.normalize(options).tokenLimit, tokenLimit(options));
+  }
+});
+
+test('page config normalizes thresholds, provider rules and model names', async () => {
+  const config = await pageConfig();
   const values = config.normalize({
     providerRules: [{ match: 'pirten', modelPrefix: 'pirten' }, { match: 'https://free.pirten.com' }],
     turnLimit: 99, tokenLimit: 1, modelItemLimit: -1,

@@ -3,11 +3,10 @@ import { lstat, mkdir, open, opendir, readFile, rename, unlink } from "node:fs/p
 import os from "node:os";
 import path from "node:path";
 import {
-  estimateTokens, historyUsage, isCompactionRequest, providerRule, ruleAccepts, signalTokens, tokenLimit, turnMetadata,
+  DEFAULT_ORIGIN, INTERNAL_MARKER, estimateTokens, historyUsage, isCompactionRequest,
+  providerRule, ruleAccepts, signalTokens, tokenLimit, turnLimit, turnMetadata,
 } from "./pirten.middleware.js";
 
-const MARKER = "__magpie_pirten_turn_limit_v1";
-const DEFAULT_TURN_LIMIT = 78;
 const LOCK_STALE_MS = 10000;
 // Leave headroom for returning to Magpie's default 1 s hook deadline.
 const STATE_BUDGET_MS = 750;
@@ -272,20 +271,18 @@ export async function onRequest(body, ctx) {
   if (!rule) return;
   // Preserve the original default window key, and separate custom rules
   // that reuse a prefix after the user changes their routing configuration.
-  const providerScope = rule.match === "https://free.pirten.com" ? rule.prefix : JSON.stringify(rule);
+  const providerScope = rule.match === DEFAULT_ORIGIN ? rule.prefix : JSON.stringify(rule);
   const identity = identityOf(body, ctx, providerScope);
   if (!identity) return;
 
-  const configuredLimit = options.turnLimit ?? options.turnThreshold;
-  const limit = Number.isInteger(configuredLimit) && configuredLimit >= 78 && configuredLimit <= 80
-    ? configuredLimit : DEFAULT_TURN_LIMIT;
+  const limit = turnLimit(options);
   const directory = typeof options.stateDirectory === "string" && options.stateDirectory.length
     ? path.resolve(options.stateDirectory) : defaultStateDirectory();
   checkBudget(budget);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const rotation = options.rotateIds === true ? await rotationIds(directory, identity, budget) : undefined;
   if (options.autoCompact === false) {
-    return { ...body, [MARKER]: { version: 1, rule, attempts: 0, compact: identity.compact, rotation } };
+    return { ...body, [INTERNAL_MARKER]: { version: 1, rule, attempts: 0, compact: identity.compact, rotation } };
   }
   const key = createHash("sha256").update(JSON.stringify([
     identity.key, identity.providerScope, identity.thread, identity.session, identity.window, identity.contextWindow,
@@ -333,7 +330,7 @@ export async function onRequest(body, ctx) {
   void sweepCounters(directory, file).catch(() => {});
   return {
     ...body,
-    [MARKER]: {
+    [INTERNAL_MARKER]: {
       version: 1,
       rule,
       attempts,

@@ -1,11 +1,11 @@
 // The Bun hook counts once before routing. Move its marker to request-local
 // state and check the actual provider for each attempt, including fallbacks.
-const DEFAULT_ORIGIN = 'https://free.pirten.com';
+export const DEFAULT_ORIGIN = 'https://free.pirten.com';
 const HISTORY_KEYS = { responses: 'input', chat: 'messages', anthropic: 'messages', gemini: 'contents' };
 const KEEP_TURNS = 12;
 const KEEP_TOKENS = 60000;
 const EXCERPT_CHARS = 6000;
-const INTERNAL_MARKER = '__magpie_pirten_turn_limit_v1';
+export const INTERNAL_MARKER = '__magpie_pirten_turn_limit_v1';
 const TURN_STATE = 'pirtenNativeCompaction';
 const COMPACT_PROMPTS = ['You are performing a CONTEXT CHECKPOINT COMPACTION.', 'You are doing a CONTEXT CHECKPOINT COMPACTION.'];
 const TURN_LIMIT_CODE = 'session_turn_limit_exceeded';
@@ -112,8 +112,20 @@ function threshold(value, min, max) {
   return Number.isSafeInteger(value) && value >= min && value <= max ? value : min;
 }
 
+export function turnLimit(options = {}) {
+  return threshold(options.turnLimit ?? options.turnThreshold, 78, 80);
+}
+
 export function tokenLimit(options = {}) {
   return threshold(options.tokenLimit ?? options.tokenThreshold, 180000, 200000);
+}
+
+export function modelItemLimit(options = {}) {
+  return threshold(options.modelItemLimit, 0, 100000);
+}
+
+export function signalTokens(options) {
+  return Number.isSafeInteger(options?.signalTokens) && options.signalTokens > 0 ? options.signalTokens : 1000000000;
 }
 
 // Count serialized fields too (tool definitions, instructions, argument JSON).
@@ -292,8 +304,8 @@ function groupHistory(items, summaryPrompt) {
 // Replay crossings rather than sliding a window on every request. The same
 // prefix stays compacted as new turns arrive, until the next crossing.
 function plan(groups, fixedTokens, options, recovery) {
-  const turnLimit = threshold(options.turnLimit ?? options.turnThreshold, 78, 80);
-  const tokenLimit = threshold(options.tokenLimit ?? options.tokenThreshold, 180000, 200000);
+  const maxTurns = turnLimit(options);
+  const maxTokens = tokenLimit(options);
   let start = 0;
   let turns = 0;
   let tokens = 0;
@@ -304,10 +316,10 @@ function plan(groups, fixedTokens, options, recovery) {
     if (!group.pinned) tokens += group.tokens;
     const reserve = start ? EXCERPT_CHARS : 0;
     const retry = recovery && !triggered && i === groups.length - 1;
-    if (!retry && turns < turnLimit && fixedTokens + tokens + reserve < tokenLimit) continue;
+    if (!retry && turns < maxTurns && fixedTokens + tokens + reserve < maxTokens) continue;
     triggered = true;
     const keepTurns = retry ? Math.min(KEEP_TURNS, Math.floor(turns / 2)) : KEEP_TURNS;
-    const target = Math.max(0, Math.min(KEEP_TOKENS, tokenLimit - fixedTokens - EXCERPT_CHARS));
+    const target = Math.max(0, Math.min(KEEP_TOKENS, maxTokens - fixedTokens - EXCERPT_CHARS));
     while (start < i && (turns > keepTurns || tokens > target)) {
       const old = groups[start++];
       turns -= old.turn;
@@ -316,7 +328,7 @@ function plan(groups, fixedTokens, options, recovery) {
       tokens -= old.tokens;
     }
   }
-  return { triggered, tokenLimit };
+  return { triggered, maxTokens };
 }
 
 function clip(text, limit) {
@@ -508,7 +520,7 @@ function trimHistory(body, ctx, options, recovery = false) {
   for (const row of rows) {
     if (!row.group || row.group.pinned) fixedTokens += row.tokens;
   }
-  const { triggered, tokenLimit } = plan(groups, fixedTokens, options, recovery);
+  const { triggered, maxTokens } = plan(groups, fixedTokens, options, recovery);
   if (!triggered) return;
 
   const removed = rows.filter(row => row.group?.removed);
@@ -524,7 +536,7 @@ function trimHistory(body, ctx, options, recovery = false) {
     }
   }
   const result = { ...body, [key]: compacted };
-  const shortened = estimate(result) >= tokenLimit && fitResults(result, key, tokenLimit, note);
+  const shortened = estimate(result) >= maxTokens && fitResults(result, key, maxTokens, note);
   if (removed.length || shortened) return result;
 }
 
@@ -586,9 +598,7 @@ function selectedProvider(ctx) {
 function turnLimitReached(response, state, options) {
   if (options.autoCompact === false || !response || typeof response !== 'object' ||
       response.status !== 'completed' || response.error || state.compact) return false;
-  const turnLimit = threshold(options.turnLimit ?? options.turnThreshold, 78, 80);
-  const itemLimit = Number.isSafeInteger(options.modelItemLimit) && options.modelItemLimit > 0
-    ? options.modelItemLimit : 0;
+  const itemLimit = modelItemLimit(options);
   const limit = tokenLimit(options);
   const responseItems = itemLimit ? historyUsage({ input: response.output }).modelItems : 0;
   const reported = response.usage?.input_tokens;
@@ -596,13 +606,9 @@ function turnLimitReached(response, state, options) {
   // requests. A locally oversized history still needs a native checkpoint.
   const inputTokens = Number.isSafeInteger(reported) && reported > 0 ? reported :
     (state.estimateVerified ? state.estimatedTokens : 0);
-  return state.attempts >= turnLimit ||
+  return state.attempts >= turnLimit(options) ||
     (itemLimit > 0 && state.modelItems + responseItems >= itemLimit) ||
     state.serializedSize >= limit || inputTokens >= limit;
-}
-
-export function signalTokens(options) {
-  return Number.isSafeInteger(options?.signalTokens) && options.signalTokens > 0 ? options.signalTokens : 1000000000;
 }
 
 function signalledResponse(response, ctx) {
