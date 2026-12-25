@@ -188,8 +188,10 @@ async function rotationIds(directory, identity, signal) {
 }
 
 export async function onRequest(body, ctx) {
+  if (ctx.state) delete ctx.state.pirtenCounterSample;
   if (!object(body) || ctx.protocol !== "responses") return;
   const options = object(ctx.options) ? ctx.options : {};
+  if (options.autoCompact === false && options.rotateIds !== true) return;
   const rule = providerRule(id(ctx.model) || id(body.model), options);
   if (!rule) return;
   // Preserve the original default window key, and separate custom rules
@@ -204,6 +206,10 @@ export async function onRequest(body, ctx) {
   const directory = typeof options.stateDirectory === "string" && options.stateDirectory.length
     ? path.resolve(options.stateDirectory) : defaultStateDirectory();
   ensureDirectory(directory);
+  const rotation = options.rotateIds === true ? await rotationIds(directory, identity, ctx.signal) : undefined;
+  if (options.autoCompact === false) {
+    return { ...body, [MARKER]: { version: 1, rule, attempts: 0, compact: identity.compact, rotation } };
+  }
   const key = createHash("sha256").update(JSON.stringify([
     identity.key, identity.providerScope, identity.thread, identity.session, identity.window, identity.contextWindow,
   ])).digest("hex");
@@ -240,12 +246,11 @@ export async function onRequest(body, ctx) {
     await atomicWrite(file, JSON.stringify({ ...previous, version: 1, attempts: next }) + "\n", ctx.signal);
     return next;
   });
-  const rotation = options.rotateIds === true ? await rotationIds(directory, identity, ctx.signal) : undefined;
   const state = ctx.state || (ctx.state = {});
   // The asynchronous hook sees the pre-routing body, not onProvider's
   // trimmed history. Never pair its original size with a shortened prompt.
   const mayTrim = !incremental && options.fallbackTrim !== false &&
-    (recovery || options.autoCompact === false || serializedSize >= tokenLimit(options));
+    (recovery || serializedSize >= tokenLimit(options));
   state.pirtenCounterSample = { file, attempts, serializedSize, compactSequence, incremental, mayTrim, rule };
   return {
     ...body,

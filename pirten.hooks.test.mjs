@@ -370,11 +370,13 @@ test('provider rules keep independent model prefixes and can target multiple Pro
 
 test('native compression can be disabled while history fallback and turn-error compatibility stay configurable', async () =>
   inState({ autoCompact: false, fallbackTrim: false }, async options => {
-    const marked = await countRequest(request(), { protocol: 'responses', options });
-    const { outgoing, ctx } = upstream(marked, options);
+    const body = request();
+    const marked = await countRequest(body, { protocol: 'responses', options });
+    assert.equal(marked, undefined);
+    const { outgoing, ctx } = upstream(body, options);
     const reply = { status: 'completed', output: [], usage: { input_tokens: 12, total_tokens: 12 } };
     assert.equal(onResponse(reply, { ...ctx, status: 200 }), undefined);
-    assert.equal(onProvider(marked, ctx), undefined);
+    assert.equal(onProvider(body, ctx), undefined);
     const error = onResponse({ error: limitError }, { ...ctx, status: 400 });
     assert.equal(error.error.code, 'context_length_exceeded');
     assert.equal(outgoing.__magpie_pirten_turn_limit_v1, undefined);
@@ -382,6 +384,32 @@ test('native compression can be disabled while history fallback and turn-error c
 
 const success = { status: 'completed', output: [{ role: 'assistant', content: 'ok' }] };
 const limitError = { code: 'session_turn_limit_exceeded', message: 'Too many turns', request_id: 'req-1' };
+
+test('all eight feature combinations preserve independent rotation, trimming and signalling', async () => {
+  const history = Array.from({ length: 78 }, () => [{ role: 'user' }, { role: 'assistant' }]).flat();
+  for (const autoCompact of [false, true]) {
+    for (const fallbackTrim of [false, true]) {
+      for (const rotateIds of [false, true]) {
+        await inState({ autoCompact, fallbackTrim, rotateIds }, async options => {
+          for (const input of [[], history]) {
+            const body = request('switches', input);
+            const hook = { protocol: 'responses', options };
+            const marked = await countRequest(body, hook);
+            const { outgoing, ctx } = upstream(marked ?? body, options);
+            assert.equal(outgoing.client_metadata.session_id !== 'session', rotateIds);
+            assert.equal(outgoing.input.length < input.length, !autoCompact && fallbackTrim && input === history);
+            assert.equal(Boolean(onResponse(success, { ...ctx, status: 200 })), autoCompact && input === history);
+            assert.equal(Boolean(hook.state?.pirtenCounterSample), autoCompact);
+            assert.equal(outgoing.__magpie_pirten_turn_limit_v1, undefined);
+          }
+          const files = await readdir(options.stateDirectory);
+          assert.equal(files.includes('rotation-key'), rotateIds);
+          assert.equal(files.some(name => name.endsWith('.json')), autoCompact);
+        });
+      }
+    }
+  }
+});
 
 test('native thresholds use the supplied range, and model items are an independent opt-in', () =>
   inState({ turnLimit: 80, tokenLimit: 200000 }, async options => {

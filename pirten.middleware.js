@@ -406,26 +406,19 @@ function shrinkResults(rows, excess) {
 export function onProvider(body, ctx) {
   const options = ctx.options || {};
   if (!matches(ctx, body)) return;
-  const native = ctx.state?.[TURN_STATE];
-  if (ctx.protocol === 'responses' && native?.version === 1) {
-    const originalBody = body;
-    if (options.rotateIds === true && native.rotation &&
-        (!options.transportModels?.length || isTransport(ctx.provider))) {
-      body = rotateCodexMetadata(body, native.rotation) || body;
-    }
-    // The client can only be signalled after a successful response. Protect
-    // full requests which could already exceed the upstream input window.
-    const limit = tokenLimit(options);
-    const oversized = !native.compact && native.serializedSize >= limit;
-    if ((options.autoCompact !== false && !oversized && !native.recovery) || options.fallbackTrim === false) {
-      return body === originalBody ? undefined : body;
-    }
-    if (options.autoCompact !== false) {
-      return trimHistory(body, ctx, options, native.recovery) ?? (body === originalBody ? undefined : body);
-    }
+  const native = ctx.protocol === 'responses' ? ctx.state?.[TURN_STATE] : undefined;
+  let changed;
+  if (options.rotateIds === true && native?.rotation &&
+      (!options.transportModels?.length || isTransport(ctx.provider))) {
+    changed = rotateCodexMetadata(body, native.rotation);
   }
-  if (options.fallbackTrim === false) return;
-  return trimHistory(body, ctx, options);
+  // A successful reply is needed for a native signal. Protect oversized
+  // full requests before sending, and keep rotation even if trimming skips.
+  const oversized = !native?.compact && native?.serializedSize >= tokenLimit(options);
+  if (options.fallbackTrim !== false && (!native || options.autoCompact === false || oversized || native.recovery)) {
+    return trimHistory(changed ?? body, ctx, options, native?.recovery) ?? changed;
+  }
+  return changed;
 }
 
 function trimHistory(body, ctx, options, recovery = false) {
