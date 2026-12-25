@@ -516,15 +516,19 @@ async function run(root, rotated) {
       requests.length = 0;
       client = new AppServerClient(CODEX_SOURCE, { ...env, CODEX_HOME: cleanClientHome }, baseUrl, PROVIDER);
       await client.start();
+      const cumulativeTokens = [];
       for (let i = 0; i < 3; i++) {
-        const { turn } = await client.turn('Check the input threshold. Reply OK.');
+        const { turn, events } = await client.turn('Check the input threshold. Reply OK.');
         assert.equal(turn.status, 'completed');
+        const usage = events.findLast(event => event.method === 'thread/tokenUsage/updated');
+        cumulativeTokens.push(usage?.params.tokenUsage.total.totalTokens);
       }
       assert.deepEqual(errors, []);
       assert.deepEqual(requests.map(row => row.compact), [false, false, true, false]);
       assert.ok(requests[3].lastSummary);
       assert.notEqual(requests[3].bodyContextWindow, requests[0].bodyContextWindow);
-      console.log(JSON.stringify({ verified: true, inputTokens: [179999, 180000], compactionRequest: 3 }));
+      assert.deepEqual(cumulativeTokens, [180001, 1180001, 1180025]);
+      console.log(JSON.stringify({ verified: true, inputTokens: [179999, 180000], compactionRequest: 3, cumulativeTokens }));
 
       await client.close();
       ordinary = 0;

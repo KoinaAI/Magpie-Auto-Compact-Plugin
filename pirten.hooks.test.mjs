@@ -337,7 +337,7 @@ test('native compaction signal is target-provider scoped and marks both SSE and 
       usage: { input_tokens: 40, output_tokens: 5, total_tokens: 45 } };
     const completed = onEvent({ type: 'response.completed', response }, stream);
     assert.equal(completed.response.usage.input_tokens, 40);
-    assert.equal(completed.response.usage.total_tokens, 1000000000);
+    assert.equal(completed.response.usage.total_tokens, 1000000);
     assert.equal(onEvent({ type: 'response.completed', response }, { ...stream, provider: { id: 'other' } }), undefined);
     const ordinary = { ...stream, state: { pirtenNativeCompaction: { version: 1, attempts: 1, modelItems: 0, estimatedTokens: 5 } } };
     assert.equal(onResponse(response, { ...ordinary, status: 200 }), undefined);
@@ -351,7 +351,7 @@ test('token and model item limits signal, compaction does not signal again, and 
     const marked = await countRequest(tokenBody, { protocol: 'responses', agent: 'codex', options, session: 'session' });
     const { ctx } = upstream(marked, options);
     const response = { status: 'completed', output: [], usage: { total_tokens: 10 } };
-    assert.equal(onResponse(response, { ...ctx, status: 200 }).usage.total_tokens, 1000000000);
+    assert.equal(onResponse(response, { ...ctx, status: 200 }).usage.total_tokens, 1000000);
 
     const compact = request();
     compact.client_metadata['x-codex-turn-metadata'] = JSON.stringify({ session_id: 'session', thread_id: 'thread',
@@ -386,6 +386,19 @@ test('marked full turns can shed an oversized tool log before the first upstream
     for (const key of ['previous_response_id', 'conversation']) {
       assert.deepEqual(upstream({ ...marked, [key]: 'prior' }, options).outgoing.input, input);
     }
+  }));
+
+test('signalling preserves usage details, larger totals and explicit legacy signals', () =>
+  inState(defaultOptions, async options => {
+    const marked = await countRequest(request(), { protocol: 'responses', options });
+    const { ctx } = upstream(marked, options);
+    const usage = { input_tokens: 180000, input_tokens_details: { cached_tokens: 150000 },
+      output_tokens: 5, output_tokens_details: { reasoning_tokens: 3 }, total_tokens: 180005 };
+    for (const [signalTokens, total_tokens] of [[undefined, 1000000], [1000000000, 1000000000], [100000, 180005]]) {
+      const reply = onResponse({ ...success, usage }, { ...ctx, status: 200, options: { ...options, signalTokens } });
+      assert.deepEqual(reply.usage, { ...usage, total_tokens });
+    }
+    assert.equal(usage.total_tokens, 180005);
   }));
 
 test('genuine totals at or above a custom signal do not mark a pending checkpoint', () =>
@@ -546,13 +559,13 @@ test('native thresholds use the supplied range, and model items are an independe
     const reply = (n, overrides = {}) => onResponse({ ...success, usage: { input_tokens: n, total_tokens: n } },
       { ...ctx, status: 200, options: { ...options, ...overrides } });
     assert.equal(reply(199999), undefined);
-    assert.equal(reply(200000).usage.total_tokens, 1000000000);
+    assert.equal(reply(200000).usage.total_tokens, 1000000);
     assert.equal(reply(180000, { tokenLimit: 220000 }).usage.input_tokens, 180000);
-    assert.equal(reply(10, { modelItemLimit: 81 }).usage.total_tokens, 1000000000);
+    assert.equal(reply(10, { modelItemLimit: 81 }).usage.total_tokens, 1000000);
     ctx.state.pirtenNativeCompaction.attempts = 79;
     assert.equal(reply(10), undefined);
     ctx.state.pirtenNativeCompaction.attempts = 80;
-    assert.equal(reply(10).usage.total_tokens, 1000000000);
+    assert.equal(reply(10).usage.total_tokens, 1000000);
     assert.equal(onResponse({ ...success, status: 'incomplete' }, { ...ctx, status: 200 }), undefined);
     assert.equal(onResponse(success, { ...ctx, status: 503 }), undefined);
   }));
@@ -599,7 +612,7 @@ test('ordinary turns continue counting after remote compaction and with context 
       assert.equal(ctx.state.pirtenNativeCompaction.attempts, 2);
       assert.deepEqual(outgoing, body);
       assert.equal(onResponse({ ...success, usage: { input_tokens: 180000 } },
-        { ...ctx, status: 200 }).usage.total_tokens, 1000000000);
+        { ...ctx, status: 200 }).usage.total_tokens, 1000000);
     }
     const configured = { ...request(), context_management: [{ type: 'compaction', compact_threshold: 200000 }] };
     const marked = await countRequest(configured, { protocol: 'responses', options });

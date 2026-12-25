@@ -125,7 +125,7 @@ export function modelItemLimit(options = {}) {
 }
 
 export function signalTokens(options) {
-  return Number.isSafeInteger(options?.signalTokens) && options.signalTokens > 0 ? options.signalTokens : 1000000000;
+  return Number.isSafeInteger(options?.signalTokens) && options.signalTokens > 0 ? options.signalTokens : 1000000;
 }
 
 // Count serialized fields too (tool definitions, instructions, argument JSON).

@@ -10,7 +10,7 @@
     rotateIds: false,
     fallbackTrim: true,
     transportModels: [],
-    signalTokens: 1000000000,
+    signalTokens: 1000000,
     stateDirectory: '',
   });
 

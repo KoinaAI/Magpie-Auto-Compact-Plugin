@@ -77,7 +77,7 @@ magpie plugin options "$PWD" '{"match":"https://free.pirten.com","rotateIds":fal
 | `fallbackTrim` | `true` | 允许在缺少原生标记、关闭原生压缩或完整请求体估算已达输入阈值时本地裁剪历史。 |
 | `transportModels` | `[]` | 非空时注册专用的 Responses Provider。填上游模型 ID，省略 Magpie 路由前缀。 |
 | `stateDirectory` | `$XDG_CONFIG_HOME/magpie/pirten-auto-compact/`，未设置时为 `~/.config/magpie/pirten-auto-compact/` | 存储计数、最近一次输入用量校准值及可选的本地随机种子。也可指定可写的绝对路径。 |
-| `signalTokens` | `1000000000` | 告知 Codex 需要压缩的 `usage.total_tokens` 值，需高于客户端的自动压缩阈值。 |
+| `signalTokens` | `1000000` | 告知 Codex 需要压缩的 `usage.total_tokens` 值，需高于客户端的自动压缩阈值。 |
 
 超出范围的轮次和输入阈值回落到默认值。兼容旧选项 `turnThreshold`、`tokenThreshold`，新名称优先。
 
@@ -102,7 +102,9 @@ magpie plugin options "$PWD" '{"match":"https://free.pirten.com","rotateIds":fal
 
 Magpie 当前的异步响应 hook 只能看到客户端最终收到的回复，无法确认最后实际命中的 Provider。因此这些用量样本仅供估算，不能单独触发压缩。实际信号由匹配路由的当前输入用量、原始请求大小、轮次或模型项数决定。仅当宿主明确提供匹配的最终 Provider 时，才允许用该样本补足之后缺失的输入用量。
 
-**Codex 显示的总 token 数可能被放大。** 达限时插件提高成功响应的 `usage.total_tokens`，保留上游提供的输入、输出和缓存用量。该总数不能用于核算费用。Codex 必须启用自动压缩且能调用摘要模型。摘要请求由客户端发起，可能单独计费。若任务此时已结束，通常等到下一次继续对话才会压缩。
+**Codex 的累计总量会包含压缩信号。** 达限时，插件把成功响应的 `usage.total_tokens` 提高到实际总量与 `signalTokens` 中的较大值，保留上游的输入、输出和缓存明细。默认信号已从 10 亿调低到 100 万。已有配置显式保存的数值仍然生效。若 Codex 自动压缩阈值达到或超过 100 万，请将信号设为高于该阈值的整数。
+
+核算用量时请查看上游明细。Codex 必须启用自动压缩且能调用摘要模型。摘要请求由客户端发起，可能单独计费。若任务此时已结束，通常等到下一次继续对话才会压缩。
 
 - 估算包含指令、工具声明和历史。ASCII 约每 3 字符算 1 token，非 ASCII 按 UTF-16 单元估算，内嵌媒体另计。成功回复的实际输入用量会校准后续请求。长日志突然超出上游硬限制时，正常请求可能在返回成功信号前失败。
 - 对普通 Responses 请求，明确的 `session_turn_limit_exceeded` 会转换为 `context_length_exceeded` 并保留原错误信息。压缩请求自身的错误原样返回。错误转换不能保证恢复已被拒绝的会话。
@@ -125,7 +127,7 @@ npm pack --dry-run
 | 场景 | 观测结果 |
 | --- | --- |
 | 默认轮次，关闭轮换 | 80 次普通请求，第 79 次上游请求为摘要。输入项从 158 降到 83，Session ID 保持不变。 |
-| 上游报告 179999、180000 个输入 token | 客户端自身阈值设为 220000。第 3 次上游请求为摘要。 |
+| 上游报告 179999、180000 个输入 token | 客户端自身阈值设为 220000。第 3 次上游请求为摘要。三轮结束时 Codex 累计总量依次为 180001、1180001、1180025。 |
 | 首次摘要返回上下文超限 | Codex 重试时摘要输入项从 34 降到 17，成功后切换窗口并继续执行。 |
 | 单次任务，开启完整轮换 | 157 次模拟工具调用，第 79、158 次上游请求为摘要。三个窗口普通请求计数依次为 78、78、2。请求头和请求体逐条核对一致。 |
 | 真实 Responses usage 持久化 | 每个窗口的状态文件均记录了模拟上游实际返回的 `input_tokens` 和对应请求大小。 |
