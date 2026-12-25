@@ -123,7 +123,9 @@ npm run test:integration
 npm pack --dry-run
 ```
 
-单测使用 Node.js 22.16 或更高版本，无第三方依赖。集成测试另需 Magpie、Codex CLI 和 Bun。找不到程序时，可设置 `MAGPIE_TEST_BINARY`、`CODEX_TEST_BINARY`、`MAGPIE_TEST_BUN` 指向对应可执行文件。
+单测使用 Node.js 22.16 或更高版本，无第三方依赖。GitHub Actions 会在 Ubuntu（Node.js 22.16.0 和 24）及 Windows（Node.js 24）执行单测，并在 Ubuntu 上解包 npm 包后复测。
+
+本地集成测试另需 Magpie、Codex CLI 和 Bun。找不到程序时，可设置 `MAGPIE_TEST_BINARY`、`CODEX_TEST_BINARY`、`MAGPIE_TEST_BUN` 指向对应可执行文件。
 
 测试先复制 Magpie 和插件并检查便携数据目录，再使用独立的 HOME、CODEX_HOME、临时计数目录和本地模拟上游。集成测试还检查 Magpie 异步 `onResponse` 是否把真实模拟上游的 `usage.input_tokens` 持久化为校准样本。已在 macOS、Magpie 0.1.7643、Bun 1.5.0 和 Codex CLI 0.180.0 实测以下场景。
 
