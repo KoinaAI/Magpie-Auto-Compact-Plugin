@@ -1,9 +1,5 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import {
-  closeSync, fsyncSync, openSync, readFileSync, statSync,
-  unlinkSync, writeFileSync,
-} from "node:fs";
-import { mkdir, rename } from "node:fs/promises";
+import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -45,6 +41,12 @@ function abortIfNeeded(signal) {
   if (signal?.aborted) throw new Error("The request was cancelled");
 }
 
+async function removeIfPresent(file) {
+  try { await unlink(file); } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+}
+
 async function withLock(lockPath, signal, callback) {
   const deadline = Date.now() + LOCK_WAIT_MS;
   let pause = 5;
@@ -52,13 +54,13 @@ async function withLock(lockPath, signal, callback) {
   for (;;) {
     abortIfNeeded(signal);
     try {
-      descriptor = openSync(lockPath, "wx", 0o600);
+      descriptor = await open(lockPath, "wx", 0o600);
       break;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
       try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
-          unlinkSync(lockPath);
+        if (Date.now() - (await stat(lockPath)).mtimeMs > LOCK_STALE_MS) {
+          await unlink(lockPath);
           continue;
         }
       } catch (statError) {
@@ -74,23 +76,20 @@ async function withLock(lockPath, signal, callback) {
     abortIfNeeded(signal);
     return await callback();
   } finally {
-    closeSync(descriptor);
-    try { unlinkSync(lockPath); } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
+    try { await descriptor.close(); } finally { await removeIfPresent(lockPath); }
   }
 }
 
 async function atomicWrite(file, value, signal) {
   const temporary = file + "." + process.pid + "." + randomBytes(8).toString("hex") + ".tmp";
-  const descriptor = openSync(temporary, "wx", 0o600);
+  const descriptor = await open(temporary, "wx", 0o600);
   let pause = 10;
   try {
     try {
-      writeFileSync(descriptor, value);
-      fsyncSync(descriptor);
+      await descriptor.writeFile(value);
+      await descriptor.sync();
     } finally {
-      closeSync(descriptor);
+      await descriptor.close();
     }
     for (;;) {
       abortIfNeeded(signal);
@@ -105,16 +104,15 @@ async function atomicWrite(file, value, signal) {
         pause *= 2;
       }
     }
-  } finally {
-    try { unlinkSync(temporary); } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
+  } catch (error) {
+    await removeIfPresent(temporary);
+    throw error;
   }
 }
 
-function savedState(file, limit) {
+async function savedState(file, limit) {
   let bytes;
-  try { bytes = readFileSync(file); } catch (error) {
+  try { bytes = await readFile(file); } catch (error) {
     if (error.code === "ENOENT") return { attempts: 0 };
     throw error;
   }
@@ -166,7 +164,7 @@ async function rotationIds(directory, identity, signal) {
     const file = path.join(directory, "rotation-key");
     let seed;
     try {
-      seed = Buffer.from(readFileSync(file, "utf8").trim(), "hex");
+      seed = Buffer.from((await readFile(file, "utf8")).trim(), "hex");
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       seed = randomBytes(32);
@@ -220,7 +218,7 @@ export async function onRequest(body, ctx) {
   let compactSequence;
   let recovery = false;
   const attempts = await withLock(file + ".lock", ctx.signal, async () => {
-    const previous = savedState(file, limit);
+    const previous = await savedState(file, limit);
     recovery = previous.phase === "failed";
     if (identity.compact) {
       // The host delivers completion asynchronously. A retried checkpoint
@@ -282,7 +280,7 @@ export async function onResponse(reply, ctx) {
     (verified || signalled || inputTokens < tokenLimit(ctx.options));
   if (!sample.compactSequence && !calibrated && !signalled) return;
   await withLock(sample.file + ".lock", ctx.signal, async () => {
-    const previous = savedState(sample.file, Number.MAX_SAFE_INTEGER);
+    const previous = await savedState(sample.file, Number.MAX_SAFE_INTEGER);
     if (sample.compactSequence) {
       if (previous.compactSequence !== sample.compactSequence || previous.phase !== "running") return;
       previous.phase = completed ? "completed" : "failed";
