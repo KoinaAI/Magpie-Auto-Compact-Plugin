@@ -300,7 +300,6 @@ test('compaction is never signalled again, including errors and unmarked legacy 
     [{ input: [...inputs, { type: 'compaction_trigger' }] }],
     [{ input: [...inputs, { type: 'compaction_summary' }] }],
     [{ input: inputs, metadata: JSON.stringify({ compaction: {} }) }],
-    [{ input: inputs, context_management: [{ type: 'compaction', compact_threshold: 180000 }] }],
     [{ input: inputs, client_metadata: { 'x-codex-turn-metadata': JSON.stringify({ request_kind: 'compaction' }) } }],
     [{ input: [...inputs, { role: 'user', content: 'You are doing a CONTEXT CHECKPOINT COMPACTION.' }] }],
     [{ input: 'You are performing a CONTEXT CHECKPOINT COMPACTION.' }],
@@ -311,6 +310,31 @@ test('compaction is never signalled again, including errors and unmarked legacy 
     assert.equal(onEvent({ type: 'response.failed', response: { error: limitError } }, ctx), undefined);
   }
 });
+
+test('ordinary turns continue counting after remote compaction and with context management', () =>
+  inState(defaultOptions, async options => {
+    for (const type of ['compaction', 'compaction_summary']) {
+      const body = request(type, [
+        ...Array.from({ length: 77 }, () => [{ role: 'assistant' }, { role: 'user' }]).flat(),
+        { type, encrypted_content: 'opaque' }, { role: 'assistant' }, { role: 'user', content: 'continue' },
+      ]);
+      const marked = await countRequest(body, { protocol: 'responses', options });
+      const { ctx, outgoing } = upstream(marked, options);
+      assert.equal(ctx.state.pirtenNativeCompaction.attempts, 2);
+      assert.deepEqual(outgoing, body);
+      assert.equal(onResponse({ ...success, usage: { input_tokens: 180000 } },
+        { ...ctx, status: 200 }).usage.total_tokens, 1000000000);
+    }
+    const configured = { ...request(), context_management: [{ type: 'compaction', compact_threshold: 200000 }] };
+    const marked = await countRequest(configured, { protocol: 'responses', options });
+    assert.equal(marked.__magpie_pirten_turn_limit_v1.attempts, 1);
+    const { ctx } = upstream(marked, options);
+    assert.equal(ctx.state.pirtenCompaction, false);
+    for (const request_kind of ['memory', 'prewarm']) {
+      const auxiliary = upstream({ metadata: { request_kind } }, options).ctx;
+      assert.equal(onResponse({ error: limitError }, { ...auxiliary, status: 400 }), undefined);
+    }
+  }));
 
 test('only the selected provider normalizes the exact turn error and consumes the marker', () => {
   const body = { input: [], __magpie_pirten_turn_limit_v1: { version: 0 } };

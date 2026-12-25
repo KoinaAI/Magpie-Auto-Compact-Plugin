@@ -104,14 +104,14 @@ export function isCompactionRequest(body, path = '') {
       if (value?.request_kind === 'compaction' || metadataObject(value?.compaction)) return true;
     }
   }
-  if (Array.isArray(body?.context_management) &&
-      body.context_management.some(item => item?.type === 'compaction')) return true;
+  // context_management configures an ordinary turn. A compaction item in
+  // input is also replayable history, including after /responses/compact.
   if (COMPACT_PROMPTS.some(prefix =>
     (typeof body?.instructions === 'string' && body.instructions.trimStart().startsWith(prefix)) ||
     (typeof body?.prompt === 'string' && body.prompt.trimStart().startsWith(prefix)))) return true;
-  if (Array.isArray(body?.input) && body.input.some(item =>
-    ['compaction', 'compaction_trigger', 'compaction_summary'].includes(item?.type))) return true;
   const last = Array.isArray(body?.input) ? body.input[body.input.length - 1] : undefined;
+  if (last?.type === 'compaction_trigger') return true;
+  if (last?.type === 'compaction_summary' && turnMetadata(body).request_kind === undefined) return true;
   const prompt = typeof body?.input === 'string' ? body.input : last?.role === 'user' ? last.content : undefined;
   return COMPACT_PROMPTS.some(prefix => startsWithText(prompt, prefix));
 }
@@ -144,7 +144,7 @@ export function historyUsage(body) {
     const type = item.type;
     const isModelItem = modelItem(item);
     if (isModelItem) modelItems++;
-    const summary = item.type === 'compaction' || (item.role === 'user' &&
+    const summary = type === 'compaction' || type === 'compaction_summary' || (item.role === 'user' &&
       (type === undefined || type === 'message') && startsWithText(item.content, SUMMARY_PREFIX));
     if (summary) {
       replies = 0;
@@ -445,6 +445,8 @@ export function onRequest(body, ctx) {
   const state = ctx.state || (ctx.state = {});
   state[TURN_STATE] = undefined;
   state.pirtenCompaction = isCompactionRequest(body, ctx.path);
+  const kind = turnMetadata(body).request_kind;
+  state.pirtenAuxiliary = kind !== undefined && kind !== 'turn';
   if (!body || !Object.hasOwn(body, INTERNAL_MARKER)) return;
   const marker = body[INTERNAL_MARKER];
   if (marker?.version === 1 && Number.isSafeInteger(marker.attempts) && marker.attempts >= 0) {
@@ -460,6 +462,7 @@ function selectedProvider(ctx) {
   const path = typeof ctx.path === 'string' ? ctx.path.split('?')[0] : '';
   const endpoint = !path || /\/responses\/?$/.test(path);
   return endpoint && ctx.protocol === 'responses' && ctx.state?.pirtenCompaction === false &&
+    !ctx.state.pirtenAuxiliary &&
     matches(ctx.provider, ctx.options);
 }
 
