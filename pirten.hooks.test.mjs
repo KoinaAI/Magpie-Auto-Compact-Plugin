@@ -202,6 +202,25 @@ test('token and model item limits signal, compaction does not signal again, and 
   });
 });
 
+test('marked full turns can shed an oversized tool log before the first upstream reply', () =>
+  inState(defaultOptions, async options => {
+    const input = [
+      { role: 'user', content: 'inspect the log' },
+      { type: 'function_call', call_id: 'log', name: 'inspect', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'log', output: 'x'.repeat(600000) },
+    ];
+    const marked = await countRequest(request('big', input), { protocol: 'responses', options });
+    const { ctx, outgoing } = upstream(marked, options);
+    assert.ok(outgoing.input[2].output.length <= 60000);
+    assert.deepEqual(outgoing.input.slice(0, 2), input.slice(0, 2));
+    assert.equal(input[2].output.length, 600000);
+    assert.ok(onResponse(success, { ...ctx, status: 200 }));
+    assert.deepEqual(upstream(marked, { ...options, fallbackTrim: false }).outgoing.input, input);
+    for (const key of ['previous_response_id', 'conversation']) {
+      assert.deepEqual(upstream({ ...marked, [key]: 'prior' }, options).outgoing.input, input);
+    }
+  }));
+
 test('malformed or unrelated requests do not receive a counter marker', async () => {
   const result = await countRequest(request(), { protocol: 'chat', agent: 'codex', options: defaultOptions, session: 'session' });
   assert.equal(result, undefined);

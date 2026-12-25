@@ -370,11 +370,22 @@ export function onProvider(body, ctx) {
         (!options.transportModels?.length || isTransport(ctx.provider))) {
       body = rotateCodexMetadata(body, native.rotation) || body;
     }
-    if (options.autoCompact !== false || options.fallbackTrim === false) {
+    // The client can only be signalled after a successful response. Protect
+    // full requests which could already exceed the upstream input window.
+    const limit = threshold(options.tokenLimit ?? options.tokenThreshold, 180000, 200000);
+    const oversized = !native.compact && native.serializedSize >= limit;
+    if ((options.autoCompact !== false && !oversized) || options.fallbackTrim === false) {
       return body === originalBody ? undefined : body;
+    }
+    if (options.autoCompact !== false) {
+      return trimHistory(body, ctx, options) ?? (body === originalBody ? undefined : body);
     }
   }
   if (options.fallbackTrim === false) return;
+  return trimHistory(body, ctx, options);
+}
+
+function trimHistory(body, ctx, options) {
   if (ctx.protocol === 'responses') {
     const kind = turnMetadata(body).request_kind;
     if ((kind && kind !== 'turn') || isCompactionRequest(body, ctx.path)) return;

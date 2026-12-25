@@ -74,7 +74,7 @@ magpie plugin options "$PWD" '{"match":"https://free.pirten.com","rotateIds":fal
 | `historyRecovery` | `true` | 通过当前窗口历史补算安装前或停用期间的回复组。 |
 | `rotateIds` | `false` | 按 Codex 的原生上下文窗口轮换上游标识。 |
 | `autoCompact` | `true` | 是否通过成功响应通知 Codex 执行原生压缩。关闭后可单独使用本地历史裁剪。 |
-| `fallbackTrim` | `true` | 是否在没有原生压缩标记时启用本地历史裁剪。关闭后只保留请求体清理和 ID 处理。 |
+| `fallbackTrim` | `true` | 允许在缺少原生标记、关闭原生压缩或完整请求体估算已达输入阈值时本地裁剪历史。 |
 | `transportModels` | `[]` | 非空时注册专用的 Responses Provider。填上游模型 ID，省略 Magpie 路由前缀。 |
 | `stateDirectory` | `$XDG_CONFIG_HOME/magpie/pirten-auto-compact/`，未设置时为 `~/.config/magpie/pirten-auto-compact/` | 存储计数、最近一次输入用量校准值及可选的本地随机种子。也可指定可写的绝对路径。 |
 | `signalTokens` | `1000000000` | 告知 Codex 需要压缩的 `usage.total_tokens` 值，需高于客户端的自动压缩阈值。 |
