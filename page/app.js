@@ -1,7 +1,7 @@
 (() => {
   const config = globalThis.PirtenPageConfig;
   const byId = id => document.getElementById(id);
-  const state = { options: {}, rules: [], language: 'zh', dirty: false, saving: false };
+  const state = { options: {}, rules: [], language: 'zh', dirty: false, revision: 0, saving: false };
   const language = {
     zh: {
       title: 'Pirten 自动压缩', intro: '设置生效的 Provider、压缩阈值和可能影响提示缓存的处理方式。',
@@ -151,6 +151,7 @@
   }
 
   function markDirty() {
+    state.revision++;
     state.dirty = true;
     status((language[state.language] || language.en).unsaved);
   }
@@ -207,11 +208,16 @@
     let values;
     try { values = readDraft(); }
     catch (error) { status(error.message, true); return; }
+    const revision = state.revision;
     state.saving = true;
     byId('save').disabled = true;
     status((language[state.language] || language.en).saving);
     try {
       const saved = await magpie.options.set(values);
+      if (revision !== state.revision) {
+        status((language[state.language] || language.en).unsaved);
+        return;
+      }
       state.options = config.normalize(saved || values);
       state.dirty = false;
       status((language[state.language] || language.en).saved);
@@ -247,13 +253,14 @@
   }
 
   async function start() {
-    bind();
+    const controls = document.querySelectorAll('input, textarea, button');
+    controls.forEach(control => { control.disabled = true; });
     if (!globalThis.magpie?.options?.get || !globalThis.magpie?.options?.set) {
       const dictionary = language[state.language];
       status(dictionary.pageUnavailable, true);
-      byId('save').disabled = true;
       return;
     }
+    bind();
     try {
       const theme = await magpie.ready;
       state.language = theme?.lang?.startsWith('zh') ? 'zh' : 'en';
@@ -266,6 +273,9 @@
     } catch (error) {
       fill(config.defaults);
       status((language[state.language] || language.en).loadFailed + ': ' + (error?.message || error), true);
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
+      updateThresholdState();
     }
   }
 

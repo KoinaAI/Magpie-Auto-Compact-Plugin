@@ -47,7 +47,11 @@ async function openSettings(options = {}, save = async values => values) {
   const document = {
     createElement: () => new PageElement(),
     getElementById: id => controls[id],
-    querySelectorAll: selector => ({ '[data-copy]': labels, 'input, textarea': inputs })[selector],
+    querySelectorAll: selector => ({
+      '[data-copy]': labels,
+      'input, textarea': inputs,
+      'input, textarea, button': [...inputs, controls['add-provider'], controls.reset, controls.save],
+    })[selector],
   };
   let changeTheme;
   const magpie = {
@@ -93,6 +97,53 @@ test('thresholds follow both switches and survive language changes and a bridge 
   assert.equal(saved.autoCompact, false);
   assert.equal(saved.fallbackTrim, true);
   assert.equal(controls.status.textContent, 'Settings saved');
+});
+
+test('the form waits for the bridge before accepting input', async () => {
+  let finish;
+  const loading = new Promise(resolve => { finish = resolve; });
+  const { controls } = await openSettings(loading);
+  for (const id of ['save', 'add-provider', 'reset', 'turn-limit']) assert.equal(controls[id].disabled, true);
+  finish({ autoCompact: false, turnLimit: 80 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(controls.save.disabled, false);
+  assert.equal(controls['turn-limit'].value, '80');
+  assert.equal(controls['item-limit'].disabled, true);
+});
+
+test('edits and resets while saving remain unsaved until the new draft is persisted', async () => {
+  for (const reset of [false, true]) {
+    const writes = [];
+    let finish;
+    const { controls } = await openSettings({ turnLimit: 79, extra: true }, values => {
+      writes.push(values);
+      return new Promise(resolve => { finish = () => resolve(values); });
+    });
+    controls['token-limit'].value = '190000';
+    controls['token-limit'].emit('input');
+    const saving = controls.save.emit('click');
+    assert.equal(controls.save.disabled, true);
+    if (reset) controls.reset.emit('click');
+    else {
+      controls['turn-limit'].value = '80';
+      controls['turn-limit'].emit('input');
+    }
+    await controls.save.emit('click');
+    assert.equal(writes.length, 1);
+    finish();
+    await saving;
+    assert.equal(controls.save.disabled, false);
+    assert.equal(controls.status.textContent, '有未保存的修改');
+    assert.equal(controls['state-pill'].textContent, '有未保存的修改');
+    const next = controls.save.emit('click');
+    finish();
+    await next;
+    assert.equal(writes[0].turnLimit, 79);
+    assert.equal(writes[1].turnLimit, reset ? 78 : 80);
+    assert.equal(writes[1].tokenLimit, reset ? 180000 : 190000);
+    assert.equal(writes[1].extra, reset ? undefined : true);
+    assert.equal(controls['state-pill'].textContent, '');
+  }
 });
 
 test('Magpie page manifest and shipped assets follow the official page contract', async () => {
