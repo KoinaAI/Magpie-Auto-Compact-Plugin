@@ -12,6 +12,7 @@ const LOCK_STALE_MS = 10000;
 const STATE_BUDGET_MS = 750;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const RETENTION_MS = 90 * DAY_MS;
+const lockQueues = new Map();
 let lastSweep;
 
 function object(value) {
@@ -40,9 +41,12 @@ function defaultStateDirectory() {
   return path.join(config, "magpie", "pirten-auto-compact");
 }
 
+function budgetError(signal) {
+  return new Error(signal?.aborted ? "The request was cancelled" : "The conversation counter is busy");
+}
+
 function checkBudget({ signal, deadline }) {
-  if (signal?.aborted) throw new Error("The request was cancelled");
-  if (Date.now() >= deadline) throw new Error("The conversation counter is busy");
+  if (signal?.aborted || Date.now() >= deadline) throw budgetError(signal);
 }
 
 async function pauseForRetry(budget, delay) {
@@ -70,7 +74,46 @@ async function reapStaleLock(lockPath, budget) {
   });
 }
 
+// Let one request per host contend for a given file. With parallel tool
+// calls this avoids repeated open/stat/reap races on the same stale lock.
 async function withLock(lockPath, budget, callback) {
+  let queue = lockQueues.get(lockPath);
+  if (queue) {
+    if (budget.skipBusy) return;
+    checkBudget(budget);
+    await new Promise((resolve, reject) => {
+      const { signal, deadline } = budget;
+      const timer = setTimeout(cancel, deadline - Date.now());
+      function cleanup() {
+        queue.delete(grant);
+        clearTimeout(timer);
+        signal?.removeEventListener?.("abort", cancel);
+      }
+      function cancel() {
+        cleanup();
+        reject(budgetError(signal));
+      }
+      function grant() {
+        cleanup();
+        resolve();
+      }
+      queue.add(grant);
+      signal?.addEventListener?.("abort", cancel, { once: true });
+    });
+  } else {
+    queue = new Set();
+    lockQueues.set(lockPath, queue);
+  }
+  try {
+    return await withFileLock(lockPath, budget, callback);
+  } finally {
+    const next = queue.values().next().value;
+    if (next) next();
+    else lockQueues.delete(lockPath);
+  }
+}
+
+async function withFileLock(lockPath, budget, callback) {
   let pause = 5;
   let descriptor;
   for (;;) {

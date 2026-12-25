@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -149,6 +149,30 @@ test('a busy counter respects the gateway deadline and cancellation without adva
     assert.equal((await readdir(options.stateDirectory)).length, 2);
   }));
 
+test('cancelled waiters leave the local queue and a failed owner hands off to the next request', () =>
+  inState(defaultOptions, async options => {
+    const ctx = { protocol: 'responses', options };
+    await countRequest(request(), ctx);
+    const { file } = ctx.state.pirtenCounterSample;
+    await writeFile(file + '.lock', 'other host');
+    const owner = new AbortController();
+    const waiter = new AbortController();
+    const submit = signal => countRequest(request(), { protocol: 'responses', options, signal });
+    const first = assert.rejects(submit(owner.signal), /cancelled/);
+    const second = assert.rejects(submit(waiter.signal), /cancelled/);
+    const next = submit();
+    const independent = await countRequest(request('another'), { protocol: 'responses', options });
+    assert.equal(independent.__magpie_pirten_turn_limit_v1.attempts, 1);
+    waiter.abort();
+    await second;
+    owner.abort();
+    await first;
+    assert.equal(await readFile(file + '.lock', 'utf8'), 'other host');
+    await unlink(file + '.lock');
+    assert.equal((await next).__magpie_pirten_turn_limit_v1.attempts, 2);
+    assert.equal((await submit()).__magpie_pirten_turn_limit_v1.attempts, 3);
+  }));
+
 test('only the abandoned owner is removed when concurrent requests reclaim a stale lock', () =>
   inState(defaultOptions, async options => {
     const ctx = { protocol: 'responses', options };
@@ -158,7 +182,12 @@ test('only the abandoned owner is removed when concurrent requests reclaim a sta
       await writeFile(file + suffix, 'abandoned');
       await utimes(file + suffix, 1, 1);
     }
-    const requests = Array.from({ length: 20 }, () => countRequest(request(), { protocol: 'responses', options }));
+    // An independent module instance shares the files but has its own queue.
+    const other = await import('./pirten.hooks.mjs?second-host');
+    const requests = Array.from({ length: 20 }, (_, i) => {
+      const submit = i % 2 ? other.onRequest : countRequest;
+      return submit(request(), { protocol: 'responses', options });
+    });
     const counts = (await Promise.all(requests)).map(body => body.__magpie_pirten_turn_limit_v1.attempts);
     assert.deepEqual(counts.sort((a, b) => a - b), Array.from({ length: 20 }, (_, i) => i + 2));
     assert.deepEqual(await readdir(options.stateDirectory), [path.basename(file)]);
