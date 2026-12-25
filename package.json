@@ -1,0 +1,41 @@
+{
+  "name": "magpie-pirten-fix",
+  "version": "0.1.0",
+  "description": "Provider-scoped Codex auto-compaction and optional session ID rotation for Magpie",
+  "type": "module",
+  "main": "./pirten.provider.mjs",
+  "files": ["page", "pirten.middleware.js", "pirten.hooks.mjs", "pirten.provider.mjs", "pirten.middleware.test.mjs", "pirten.hooks.test.mjs", "page.test.mjs", "test/*.mjs", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test pirten.middleware.test.mjs pirten.hooks.test.mjs page.test.mjs",
+    "test:integration": "node test/native-compaction.integration.mjs"
+  },
+  "keywords": ["magpie", "magpie-middleware", "codex", "pirten"],
+  "magpie": {
+    "name": "Pirten Auto Compact",
+    "page": {
+      "title": "Pirten Auto Compact",
+      "titles": { "zh": "Pirten 自动压缩" },
+      "file": "page/index.html"
+    },
+    "permissions": [],
+    "summary": {
+      "zh": "按供应商地址或 ID 匹配，在轮次或输入量达限时触发 Codex 原生压缩，并可选轮换上游会话和上下文窗口标识。",
+      "en": "Trigger native Codex compaction for one provider at the configured turn or input threshold."
+    },
+    "middleware": "./pirten.middleware.js",
+    "hooks": "./pirten.hooks.mjs",
+    "options": {
+      "match": "https://free.pirten.com",
+      "autoCompact": true,
+      "turnLimit": 78,
+      "modelItemLimit": 0,
+      "tokenLimit": 180000,
+      "historyRecovery": true,
+      "rotateIds": false,
+      "fallbackTrim": true,
+      "transportModels": [],
+      "signalTokens": 1000000000,
+      "stateDirectory": ""
+    }
+  }
+}

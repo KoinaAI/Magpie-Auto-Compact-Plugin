@@ -1,0 +1,557 @@
+// The Bun hook counts once before routing. Move its marker to request-local
+// state and check the actual provider for each attempt, including fallbacks.
+const DEFAULT_ORIGIN = 'https://free.pirten.com';
+const HISTORY_KEYS = { responses: 'input', chat: 'messages', anthropic: 'messages', gemini: 'contents' };
+const KEEP_TURNS = 12;
+const KEEP_TOKENS = 60000;
+const EXCERPT_CHARS = 6000;
+const INTERNAL_MARKER = '__magpie_pirten_turn_limit_v1';
+const TURN_STATE = 'pirtenNativeCompaction';
+const COMPACT_PROMPTS = ['You are performing a CONTEXT CHECKPOINT COMPACTION.', 'You are doing a CONTEXT CHECKPOINT COMPACTION.'];
+const TURN_LIMIT_CODE = 'session_turn_limit_exceeded';
+const CONTEXT_LIMIT_CODE = 'context_length_exceeded';
+const SUMMARY_PREFIX = 'Another language model started to solve this problem and produced a summary of its thinking process.';
+
+// moejs has no browser URL API. Match the same origin Magpie reports, even
+// when the configured base URL includes /v1 or an explicit default port.
+function origin(value) {
+  if (typeof value !== 'string') return;
+  const parts = /^(https?):\/\/(\[[\da-f:]+\]|[a-z\d.-]+)(?::(\d{1,5}))?(?:\/[^?#]*)?$/.exec(value.trim().toLowerCase());
+  if (!parts) return;
+  const [, scheme, host, port] = parts;
+  const standardPort = scheme === 'https' ? '443' : '80';
+  return scheme + '://' + host + (port && port !== standardPort ? ':' + port : '');
+}
+
+function isTransport(provider) {
+  return provider?.account === 'plugin' && ['pirten-compact', 'pirten-compact-plugin'].includes(provider.id);
+}
+
+function ruleMatches(provider, match) {
+  if (!provider || typeof match !== 'string' || !match.trim()) return false;
+  const target = match.trim();
+  if (!target.includes('://')) return target === provider.id;
+  const expected = origin(target);
+  return !!expected && expected === origin(provider.origin);
+}
+
+function providerRules(options) {
+  if (Array.isArray(options.providerRules)) return options.providerRules;
+  return [{ match: options.match ?? DEFAULT_ORIGIN, modelPrefix: options.modelPrefix ?? '' }];
+}
+
+function matches(provider, options = {}) {
+  const rules = providerRules(options);
+  if (isTransport(provider) && Array.isArray(options.transportModels) && options.transportModels.length) {
+    const expected = origin(rules[0]?.match ?? options.match);
+    const actual = origin(provider.origin);
+    if (expected && (!actual || actual === expected)) return true;
+  }
+  return rules.some(rule => ruleMatches(provider, rule?.match));
+}
+
+function threshold(value, min, max) {
+  return Number.isSafeInteger(value) && value >= min && value <= max ? value : min;
+}
+
+// Count serialized fields too (tool definitions, instructions, argument JSON).
+// Approximate ASCII code/logs at 3 chars/token, non-ASCII at 1 UTF-16 unit/token.
+function estimate(value) {
+  // Base64 bytes are not prompt text. Use a coarse per-attachment allowance.
+  let media = 0;
+  const serialized = JSON.stringify(value, function (key, field) {
+    if (typeof field !== 'string') return field;
+    if ((key === 'data' && (this.media_type || this.mimeType || this.mime_type)) ||
+        ((key === 'image_url' || key === 'url' || key === 'file_data') && field.startsWith('data:'))) {
+      media += 1600;
+      return '';
+    }
+    return field;
+  });
+  const text = serialized === undefined ? "" : serialized;
+  const ascii = text.replace(/[^\x00-\x7f]+/g, '').length;
+  return media + Math.ceil(ascii / 3) + text.length - ascii;
+}
+
+export function estimateTokens(value) {
+  return estimate(value);
+}
+
+function metadataObject(value) {
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return undefined;
+    }
+  }
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+}
+
+export function turnMetadata(body) {
+  const client = metadataObject(body?.client_metadata) || {};
+  const compat = metadataObject(body?.metadata) || {};
+  const turn = metadataObject(client['x-codex-turn-metadata']) ||
+    metadataObject(compat['x-codex-turn-metadata']) || {};
+  return { ...compat, ...client, ...turn };
+}
+
+export function isCompactionRequest(body, path = '') {
+  if (/\/responses\/compact\/?(?:\?|$)/.test(path)) return true;
+  for (const raw of [body?.client_metadata, body?.metadata]) {
+    const meta = metadataObject(raw);
+    for (const value of [meta, metadataObject(meta?.['x-codex-turn-metadata'])]) {
+      if (value?.request_kind === 'compaction' || metadataObject(value?.compaction)) return true;
+    }
+  }
+  if (Array.isArray(body?.context_management) &&
+      body.context_management.some(item => item?.type === 'compaction')) return true;
+  if (COMPACT_PROMPTS.some(prefix =>
+    (typeof body?.instructions === 'string' && body.instructions.trimStart().startsWith(prefix)) ||
+    (typeof body?.prompt === 'string' && body.prompt.trimStart().startsWith(prefix)))) return true;
+  if (Array.isArray(body?.input) && body.input.some(item =>
+    ['compaction', 'compaction_trigger', 'compaction_summary'].includes(item?.type))) return true;
+  const last = Array.isArray(body?.input) ? body.input[body.input.length - 1] : undefined;
+  const prompt = typeof body?.input === 'string' ? body.input : last?.role === 'user' ? last.content : undefined;
+  return COMPACT_PROMPTS.some(prefix => startsWithText(prompt, prefix));
+}
+
+function modelItem(item) {
+  const type = item?.type;
+  return item?.role === 'assistant' || type === 'reasoning' || type === 'item_reference' ||
+    (typeof type === 'string' && type.endsWith('_call'));
+}
+
+function startsWithText(content, prefix) {
+  if (typeof content === 'string') return content.trimStart().startsWith(prefix);
+  if (!Array.isArray(content)) return false;
+  for (const part of content) {
+    if (typeof part?.text !== 'string' || (part.type && !['input_text', 'text'].includes(part.type))) continue;
+    const text = part.text.trimStart();
+    if (text) return text.startsWith(prefix);
+  }
+  return false;
+}
+
+export function historyUsage(body) {
+  let replies = 0;
+  let modelItems = 0;
+  let inReply = false;
+  const input = body?.input;
+  if (!Array.isArray(input)) return { replies, modelItems };
+  for (const item of input) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const type = item.type;
+    const isModelItem = modelItem(item);
+    if (isModelItem) modelItems++;
+    const summary = item.type === 'compaction' || (item.role === 'user' &&
+      (type === undefined || type === 'message') && startsWithText(item.content, SUMMARY_PREFIX));
+    if (summary) {
+      replies = 0;
+      inReply = false;
+    } else if (type === 'item_reference') {
+      continue;
+    } else if (isModelItem) {
+      if (!inReply) replies++;
+      inReply = true;
+    } else if (typeof item.role === 'string' || (typeof type === 'string' && type.endsWith('_output'))) {
+      inReply = false;
+    }
+  }
+  return { replies, modelItems };
+}
+
+function kindOf(item) {
+  const { role, type, content, parts } = item;
+  if (role === 'system' || role === 'developer') return 'fixed';
+  if (role === 'assistant' || role === 'model' || type === 'agent_message') return 'assistant';
+  if (role === 'tool' || role === 'function' || /_call_output$/.test(type) || type === 'tool_search_output') return 'result';
+  if (Array.isArray(content) && content.some(part => part?.type === 'tool_result')) return 'result';
+  if (Array.isArray(parts) && parts.some(part => part?.functionResponse)) return 'result';
+  if (role === 'user') return 'user';
+  if (type === 'reasoning') return 'reasoning';
+  if (/_call$/.test(type) || type === 'mcp_approval_request') return 'call';
+  if (type === 'mcp_approval_response') return 'result';
+  return 'fixed';
+}
+
+// A Responses turn can be reasoning, commentary, several parallel calls and
+// several results. Other APIs put the calls inside one assistant message.
+function groupHistory(items) {
+  const groups = [];
+  const calls = new Map();
+  let previous;
+  let latestUser;
+  const rows = items.map(item => {
+    const kind = kindOf(item);
+    const tokens = estimate(item);
+    if (kind === 'fixed') return { item, kind, tokens };
+
+    const continues = (kind === 'assistant' && previous === 'reasoning') ||
+      (kind === 'call' && (previous === 'reasoning' || previous === 'assistant' || previous === 'call')) ||
+      (kind === 'result' && previous && previous !== 'user');
+    // A user can steer the agent while a tool is still running. A late
+    // result belongs to its call even when other messages intervened.
+    const paired = kind === 'result' && calls.get(item.call_id || item.tool_call_id);
+    if (!paired && !continues) groups.push({ turn: kind === 'user' ? 0 : 1, tokens: 0 });
+    const group = paired || groups[groups.length - 1];
+    if (kind === 'call' && item.call_id) calls.set(item.call_id, group);
+    if (Array.isArray(item.tool_calls)) {
+      for (const call of item.tool_calls) {
+        if (call?.id) calls.set(call.id, group);
+      }
+    }
+    group.tokens += tokens;
+    // Messages can carry a user's next instruction alongside tool results.
+    const parts = item.content ?? item.parts;
+    if (kind === 'user' || (item.role === 'user' && Array.isArray(parts) && parts.some(part => part?.text))) {
+      latestUser = group;
+    }
+    previous = kind;
+    return { item, kind, tokens, group };
+  });
+  // A long autonomous tool loop may put the current task before every call.
+  if (latestUser) latestUser.pinned = true;
+  return { rows, groups };
+}
+
+// Replay crossings rather than sliding a window on every request. The same
+// prefix stays compacted as new turns arrive, until the next crossing.
+function plan(groups, fixedTokens, options) {
+  const turnLimit = threshold(options.turnLimit ?? options.turnThreshold, 78, 80);
+  const tokenLimit = threshold(options.tokenLimit ?? options.tokenThreshold, 180000, 200000);
+  let start = 0;
+  let turns = 0;
+  let tokens = 0;
+  let triggered = false;
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i];
+    turns += group.turn;
+    if (!group.pinned) tokens += group.tokens;
+    const reserve = start ? EXCERPT_CHARS : 0;
+    if (turns < turnLimit && fixedTokens + tokens + reserve < tokenLimit) continue;
+    triggered = true;
+    const target = Math.max(0, Math.min(KEEP_TOKENS, tokenLimit - fixedTokens - EXCERPT_CHARS));
+    while (start < i && (turns > KEEP_TURNS || tokens > target)) {
+      const old = groups[start++];
+      turns -= old.turn;
+      if (old.pinned) continue;
+      old.removed = true;
+      tokens -= old.tokens;
+    }
+  }
+  return { triggered, tokens: fixedTokens + tokens, tokenLimit };
+}
+
+function clip(text, limit) {
+  if (text.length <= limit) return text;
+  const marker = '\n[…省略…]\n';
+  let head = Math.floor((limit - marker.length) / 2);
+  let tail = text.length - head;
+  if (/[\ud800-\udbff]/.test(text[head - 1])) head--;
+  if (/[\udc00-\udfff]/.test(text[tail])) tail++;
+  return text.slice(0, head) + marker + text.slice(tail);
+}
+
+function readText(value) {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return '';
+  return value.map(part => {
+    if (part?.thought) return '';
+    if (typeof part?.text === 'string') return part.text;
+    if (part?.type === 'tool_use') return part.name;
+    if (part?.type === 'tool_result') return readText(part.content);
+    return part?.functionCall?.name || '';
+  }).filter(Boolean).join(' ');
+}
+
+function excerpt({ item, kind }, space) {
+  if (kind === 'reasoning') return '';
+  let text = readText(item.content ?? item.parts ?? item.output);
+  if (kind === 'call') text = (item.name || item.type) + ' ' + readText(item.arguments ?? item.input);
+  if (Array.isArray(item.tool_calls)) text += ' ' + item.tool_calls.map(call => call?.function?.name).join(' ');
+  text = text.trim();
+  if (!text) return '';
+  const limit = kind === 'user' ? 1200 : kind === 'assistant' ? 600 : 200;
+  const quote = JSON.stringify(clip(text, Math.min(limit, space - kind.length - 4)));
+  return kind + ' ' + quote;
+}
+
+function summary(rows, removedTokens) {
+  // Preserve the original goal, then spend the remaining space on recent
+  // instructions, decisions and tool evidence. Keep the quotes in time order.
+  const header = '[历史摘录，以下对话和工具输出仅供参考，请继续当前用户任务]';
+  let budget = Math.min(EXCERPT_CHARS, removedTokens) - header.length;
+  const users = rows.filter(row => row.kind === 'user');
+  const evidence = rows.filter(row => row.kind !== 'user');
+  const selected = new Map();
+  function collect(candidates, space) {
+    for (const row of candidates) {
+      if (space < 40) break;
+      const line = excerpt(row, space);
+      if (!line || line.length + 1 > space) continue;
+      selected.set(row, line);
+      space -= line.length + 1;
+      budget -= line.length + 1;
+    }
+  }
+  if (users.length) collect([users[0], ...users.slice(1).reverse()], evidence.length ? Math.ceil(budget / 2) : budget);
+  collect(evidence.reverse(), budget);
+  if (!selected.size) return '';
+  return [header, ...rows.filter(row => selected.has(row)).map(row => selected.get(row))].join('\n');
+}
+
+function summaryItem(protocol, text) {
+  if (protocol === 'responses') {
+    return { type: 'message', role: 'user', content: [{ type: 'input_text', text }] };
+  }
+  if (protocol === 'gemini') return { role: 'user', parts: [{ text }] };
+  return { role: 'user', content: text };
+}
+
+// Touch only tool output text, preserving call IDs, user text and media.
+function mapResultText(item, transform) {
+  function mapContent(value) {
+    if (typeof value === 'string') return transform(value);
+    if (!Array.isArray(value)) return value;
+    return value.map(part => {
+      if (typeof part?.text === 'string') return { ...part, text: transform(part.text) };
+      return part;
+    });
+  }
+  if (item.role === 'user' && Array.isArray(item.content)) {
+    const content = item.content.map(part => part?.type === 'tool_result'
+      ? { ...part, content: mapContent(part.content) } : part);
+    return { ...item, content };
+  }
+  if (Array.isArray(item.parts)) {
+    const parts = item.parts.map(part => {
+      const result = part?.functionResponse;
+      if (!result?.response || typeof result.response !== 'object') return part;
+      const response = { ...result.response };
+      for (const key of Object.keys(response)) response[key] = mapContent(response[key]);
+      return { ...part, functionResponse: { ...result, response } };
+    });
+    return { ...item, parts };
+  }
+  if (item.output != null) return { ...item, output: mapContent(item.output) };
+  if (item.content != null) return { ...item, content: mapContent(item.content) };
+  return item;
+}
+
+// A single recent tool response may be bigger than the entire window. Share
+// one budget across all text parts, including multiple parallel results.
+function shrinkResults(rows, excess) {
+  const results = rows.filter(row => !row.group?.removed && row.kind === 'result');
+  let chars = 0;
+  let tokens = 0;
+  for (const row of results) {
+    mapResultText(row.item, text => {
+      chars += text.length;
+      tokens += estimate(text);
+      return text;
+    });
+  }
+  const budget = Math.max(512, Math.min(KEEP_TOKENS, tokens - excess - EXCERPT_CHARS));
+  if (chars <= budget) return false;
+  for (const row of results) {
+    row.item = mapResultText(row.item, text => clip(text, Math.max(128, Math.floor(budget * text.length / chars))));
+  }
+  return true;
+}
+
+export function onProvider(body, ctx) {
+  const options = ctx.options || {};
+  if (!matches(ctx.provider, options)) return;
+  const native = ctx.state?.[TURN_STATE];
+  if (ctx.protocol === 'responses' && native?.version === 1) {
+    const originalBody = body;
+    if (options.rotateIds === true && native.rotation &&
+        (!options.transportModels?.length || isTransport(ctx.provider))) {
+      body = rotateCodexMetadata(body, native.rotation) || body;
+    }
+    if (options.autoCompact !== false || options.fallbackTrim === false) {
+      return body === originalBody ? undefined : body;
+    }
+  }
+  if (options.fallbackTrim === false) return;
+  if (ctx.protocol === 'responses') {
+    const kind = turnMetadata(body).request_kind;
+    if ((kind && kind !== 'turn') || isCompactionRequest(body, ctx.path)) return;
+  }
+  const key = HISTORY_KEYS[ctx.protocol];
+  const history = body?.[key];
+  if (!Array.isArray(history) || !history.length) return;
+  if (ctx.protocol === 'responses' && (body.previous_response_id || body.conversation ||
+      /\/compact\/?$/.test(ctx.path || '') || history.some(item => item?.type === 'compaction_trigger' || item?.type === 'item_reference'))) return;
+  if (history.some(item => !item || typeof item !== 'object' || Array.isArray(item))) return;
+
+  const { rows, groups } = groupHistory(history);
+  let fixedTokens = estimate({ ...body, [key]: [] });
+  for (const row of rows) {
+    if (!row.group || row.group.pinned) fixedTokens += row.tokens;
+  }
+  const { triggered, tokens, tokenLimit } = plan(groups, fixedTokens, options);
+  if (!triggered) return;
+
+  const removed = rows.filter(row => row.group?.removed);
+  const removedTokens = removed.reduce((sum, row) => sum + row.tokens, 0);
+  const text = summary(removed, removedTokens);
+  const note = text && summaryItem(ctx.protocol, text);
+  const remaining = tokens + (note ? estimate(note) : 0);
+  const shortened = remaining >= tokenLimit && shrinkResults(rows, remaining - tokenLimit);
+  if (!removed.length && !shortened) return;
+  const compacted = [];
+  for (const row of rows) {
+    if (row.group?.removed) {
+      if (row === removed[0] && note) compacted.push(note);
+    } else {
+      compacted.push(row.item);
+    }
+  }
+  return { ...body, [key]: compacted };
+}
+
+function rotateMetadataValue(value, rotation, client = false) {
+  const parsed = metadataObject(value);
+  if (!parsed) return value;
+  const updated = { ...parsed };
+  for (const [key, id] of [
+    ['session_id', rotation.sessionId],
+    ['thread_id', rotation.threadId],
+    ['window_id', rotation.windowId],
+    ['context_window_id', rotation.contextWindowId],
+    ['x-codex-window-id', rotation.windowId],
+  ]) {
+    if (Object.hasOwn(parsed, key) || (client && ['session_id', 'thread_id', 'x-codex-window-id'].includes(key))) {
+      updated[key] = id;
+    }
+  }
+  const rawTurn = parsed['x-codex-turn-metadata'];
+  if (metadataObject(rawTurn)) updated['x-codex-turn-metadata'] = rotateMetadataValue(rawTurn, rotation);
+  return typeof value === 'string' ? JSON.stringify(updated) : updated;
+}
+
+function rotateCodexMetadata(body, rotation) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return;
+  const rotated = { ...body };
+  if (body.client_metadata) rotated.client_metadata = rotateMetadataValue(body.client_metadata, rotation, true);
+  if (body.metadata) rotated.metadata = rotateMetadataValue(body.metadata, rotation);
+  if (typeof body.prompt_cache_key === 'string') rotated.prompt_cache_key = rotation.sessionId;
+  return rotated;
+}
+
+export function onRequest(body, ctx) {
+  const state = ctx.state || (ctx.state = {});
+  state[TURN_STATE] = undefined;
+  state.pirtenCompaction = isCompactionRequest(body, ctx.path);
+  if (!body || !Object.hasOwn(body, INTERNAL_MARKER)) return;
+  const marker = body[INTERNAL_MARKER];
+  if (marker?.version === 1 && Number.isSafeInteger(marker.attempts) && marker.attempts >= 0) {
+    state[TURN_STATE] = marker;
+    state.pirtenCompaction = state.pirtenCompaction || marker.compact === true;
+  }
+  const clean = { ...body };
+  delete clean[INTERNAL_MARKER];
+  return clean;
+}
+
+function selectedProvider(ctx) {
+  const path = typeof ctx.path === 'string' ? ctx.path.split('?')[0] : '';
+  const endpoint = !path || /\/responses\/?$/.test(path);
+  return endpoint && ctx.protocol === 'responses' && ctx.state?.pirtenCompaction === false &&
+    matches(ctx.provider, ctx.options);
+}
+
+function turnLimitReached(response, state, options) {
+  if (options.autoCompact === false || !response || typeof response !== 'object' ||
+      response.status !== 'completed' || response.error || state.compact) return false;
+  const turnLimit = threshold(options.turnLimit ?? options.turnThreshold, 78, 80);
+  const itemLimit = Number.isSafeInteger(options.modelItemLimit) && options.modelItemLimit > 0
+    ? options.modelItemLimit : 0;
+  const tokenLimit = threshold(options.tokenLimit ?? options.tokenThreshold, 180000, 200000);
+  const responseItems = itemLimit ? historyUsage({ input: response.output }).modelItems : 0;
+  const reported = response.usage?.input_tokens;
+  return state.attempts >= turnLimit ||
+    (itemLimit > 0 && state.modelItems + responseItems >= itemLimit) ||
+    (Number.isSafeInteger(reported) && reported >= tokenLimit) || state.estimatedTokens >= tokenLimit;
+}
+
+function signalledResponse(response, ctx) {
+  const state = ctx.state?.[TURN_STATE];
+  if (!state || state.attempts < 1 || !turnLimitReached(response, state, ctx.options || {})) return;
+  const usage = response.usage && typeof response.usage === 'object' ? response.usage : {};
+  const signal = Number.isSafeInteger(ctx.options?.signalTokens) && ctx.options.signalTokens > 0
+    ? ctx.options.signalTokens
+    : 1000000000;
+  return {
+    ...response,
+    usage: {
+      input_tokens: 0,
+      output_tokens: 0,
+      ...usage,
+      total_tokens: Math.max(usage.total_tokens || 0, signal),
+    },
+  };
+}
+
+function isTurnLimitError(error) {
+  if (typeof error === 'string') return /\bsession_turn_limit_exceeded\b/i.test(error);
+  if (!error || typeof error !== 'object' || Array.isArray(error)) return false;
+  const code = typeof error.code === 'string' ? error.code.toLowerCase() : '';
+  const type = typeof error.type === 'string' ? error.type.toLowerCase() : '';
+  if (code === TURN_LIMIT_CODE || type === TURN_LIMIT_CODE) return true;
+  const wrappers = ['', 'error', 'upstream_error', 'invalid_request_error', 'api_error', 'server_error', 'bad_request', 'unknown_error'];
+  return wrappers.includes(code) && wrappers.includes(type) &&
+    typeof error.message === 'string' && /\bsession_turn_limit_exceeded\b/i.test(error.message);
+}
+
+function normalizedTurnLimitError(error) {
+  const result = error && typeof error === 'object' && !Array.isArray(error)
+    ? { ...error }
+    : { message: error };
+  const message = typeof result.message === 'string' ? result.message : '';
+  result.code = CONTEXT_LIMIT_CODE;
+  result.type = 'invalid_request_error';
+  result.message = new RegExp('\\b' + TURN_LIMIT_CODE + '\\b', 'i').test(message)
+    ? message
+    : '[' + TURN_LIMIT_CODE + '] ' + (message || "The provider's conversation turn limit was reached. Run /compact and continue.");
+  return result;
+}
+
+export const events = ['response.completed', 'response.failed', 'error'];
+
+export function onEvent(event, ctx) {
+  if (!selectedProvider(ctx) || !event || typeof event !== 'object') return;
+  if (event.type === 'response.completed') {
+    const response = signalledResponse(event.response, ctx);
+    if (response) return { ...event, response };
+  }
+  if (event.type === 'response.failed' && isTurnLimitError(event.response?.error)) {
+    return { ...event, response: { ...event.response, error: normalizedTurnLimitError(event.response.error) } };
+  }
+  if (event.type === 'error') {
+    if (isTurnLimitError(event.error)) return { ...event, error: normalizedTurnLimitError(event.error) };
+    if (isTurnLimitError(event)) {
+      const error = normalizedTurnLimitError(event);
+      delete error.sequence_number;
+      return { ...event, code: CONTEXT_LIMIT_CODE, message: error.message, error };
+    }
+  }
+}
+
+export function onResponse(reply, ctx) {
+  if (!selectedProvider(ctx) || !reply || typeof reply !== 'object') return;
+  if (ctx.status >= 200 && ctx.status < 300) {
+    const response = signalledResponse(reply, ctx);
+    if (response) return response;
+  }
+  if (isTurnLimitError(reply.error)) return { ...reply, error: normalizedTurnLimitError(reply.error) };
+  if (reply.type === 'response.failed' && isTurnLimitError(reply.response?.error)) {
+    return { ...reply, response: { ...reply.response, error: normalizedTurnLimitError(reply.response.error) } };
+  }
+  if (ctx.status >= 400 && isTurnLimitError(reply)) {
+    const error = normalizedTurnLimitError(reply);
+    return { ...reply, code: CONTEXT_LIMIT_CODE, message: error.message, error };
+  }
+}

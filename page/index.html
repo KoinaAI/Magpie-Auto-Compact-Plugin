@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pirten 自动压缩</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="_magpie/bridge.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="settings">
+    <header class="page-head">
+      <div>
+        <h1 data-copy="title">Pirten 自动压缩</h1>
+        <p data-copy="intro">设置自动压缩作用范围、触发阈值和缓存处理方式。</p>
+      </div>
+      <span class="state-pill" id="state-pill" aria-live="polite"></span>
+    </header>
+
+    <section class="card" aria-labelledby="providers-title">
+      <div class="section-head">
+        <div>
+          <h2 id="providers-title" data-copy="providersTitle">生效的 Provider</h2>
+          <p data-copy="providersHelp">按 Provider ID 或 API origin 匹配。填写模型前缀可避免统计同一线程中的其他模型。</p>
+        </div>
+        <button class="quiet-button" id="add-provider" type="button" data-copy="addProvider">添加 Provider</button>
+      </div>
+      <div class="provider-list" id="provider-list"></div>
+    </section>
+
+    <section class="card" aria-labelledby="compact-title">
+      <div class="section-head">
+        <div>
+          <h2 id="compact-title" data-copy="compactTitle">Codex 原生压缩</h2>
+          <p data-copy="compactHelp">达限后通过成功响应通知 Codex 在下一次模型请求前压缩。</p>
+        </div>
+        <label class="switch">
+          <span class="sr-only" data-copy="nativeToggle">启用 Codex 原生压缩</span>
+          <input id="auto-compact" type="checkbox">
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+      </div>
+      <div class="field-grid thresholds" id="threshold-fields">
+        <label class="field" for="turn-limit">
+          <span data-copy="turnLimit">普通请求轮数</span>
+          <input id="turn-limit" type="number" min="78" max="80" step="1" inputmode="numeric">
+          <small data-copy="turnLimitHelp">允许范围 78–80。工具调用后的模型请求也计入。</small>
+        </label>
+        <label class="field" for="token-limit">
+          <span data-copy="tokenLimit">输入 token 阈值</span>
+          <input id="token-limit" type="number" min="180000" max="200000" step="1000" inputmode="numeric">
+          <small data-copy="tokenLimitHelp">允许范围 180K–200K。优先使用上游实际用量校准估算。</small>
+        </label>
+        <label class="field" for="item-limit">
+          <span data-copy="itemLimit">模型输出项保护</span>
+          <input id="item-limit" type="number" min="0" max="100000" step="1" inputmode="numeric">
+          <small data-copy="itemLimitHelp">0 表示关闭。并行工具较多时可能早于轮数触发。</small>
+        </label>
+      </div>
+      <div class="toggle-row compact-toggle">
+        <div>
+          <label for="history-recovery" data-copy="historyRecovery">从已有历史补算轮数</label>
+          <p data-copy="historyRecoveryHelp">包括安装插件或重新启用之前的回复组。</p>
+        </div>
+        <label class="switch">
+          <span class="sr-only" data-copy="historyRecovery">从已有历史补算轮数</span>
+          <input id="history-recovery" type="checkbox">
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="cache-title">
+      <div class="section-head">
+        <div>
+          <h2 id="cache-title" data-copy="cacheTitle">缓存相关处理</h2>
+          <p data-copy="cacheHelp">这些选项会改写上游会话标识或请求历史。</p>
+        </div>
+      </div>
+      <div class="toggle-row">
+        <div>
+          <label for="rotate-ids" data-copy="rotateIds">按上下文窗口轮换 ID</label>
+          <p data-copy="rotateIdsHelp">同一窗口保持稳定，压缩进入下一窗口后更新上游 ID。</p>
+        </div>
+        <label class="switch">
+          <span class="sr-only" data-copy="rotateIds">按上下文窗口轮换 ID</span>
+          <input id="rotate-ids" type="checkbox">
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div>
+          <label for="fallback-trim" data-copy="fallbackTrim">启用本地历史裁剪兜底</label>
+          <p data-copy="fallbackTrimHelp">仅在异步计数 hook 未提供原生压缩标记时运行，会改写提交给上游的历史。</p>
+        </div>
+        <label class="switch">
+          <span class="sr-only" data-copy="fallbackTrim">启用本地历史裁剪兜底</span>
+          <input id="fallback-trim" type="checkbox">
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+      </div>
+      <label class="field model-list" for="transport-models">
+        <span data-copy="transportModels">完整 ID 轮换的模型</span>
+        <textarea id="transport-models" rows="2" spellcheck="false" placeholder="gpt-5.4"></textarea>
+        <small data-copy="transportModelsHelp">每行一个上游模型 ID。填写后可使用 pirten-compact 路由同步改写请求头和请求体，并在 Magpie 中登录该 Provider。</small>
+      </label>
+      <p class="inline-note" id="rotation-note" hidden data-copy="rotationNote">未填写模型时，现有 Provider 的 HTTP 请求头可能仍携带原 ID。</p>
+    </section>
+
+    <details class="advanced">
+      <summary data-copy="advanced">高级设置</summary>
+      <section class="card advanced-card">
+        <div class="field-grid">
+          <label class="field" for="signal-tokens">
+            <span data-copy="signalTokens">压缩信号 total_tokens</span>
+            <input id="signal-tokens" type="number" min="1" step="1" inputmode="numeric">
+            <small data-copy="signalTokensHelp">需高于 Codex 的自动压缩阈值。该值会使显示的总量偏大。</small>
+          </label>
+          <label class="field" for="state-directory">
+            <span data-copy="stateDirectory">状态目录</span>
+            <input id="state-directory" type="text" spellcheck="false" placeholder="Magpie 配置目录">
+            <small data-copy="stateDirectoryHelp">留空时使用 Magpie 用户配置目录。</small>
+          </label>
+        </div>
+      </section>
+    </details>
+
+    <footer class="actions">
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+      <div class="action-buttons">
+        <button id="reset" class="quiet-button" type="button" data-copy="reset">恢复默认</button>
+        <button id="save" class="primary-button" type="button" data-copy="save">保存设置</button>
+      </div>
+    </footer>
+  </main>
+</body>
+</html>

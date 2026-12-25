@@ -1,0 +1,382 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+import transport from './pirten.provider.mjs';
+import { onRequest as countRequest, onResponse as countResponse } from './pirten.hooks.mjs';
+import { events, historyUsage, onEvent, onProvider, onRequest, onResponse } from './pirten.middleware.js';
+
+const provider = { id: 'pirten', origin: 'https://free.pirten.com' };
+const defaultOptions = { match: 'https://free.pirten.com', turnLimit: 78, modelItemLimit: 0, tokenLimit: 180000 };
+
+function request(windowId = 'thread:0', input = []) {
+  return {
+    model: 'pirten/gpt-6.3-astra',
+    prompt_cache_key: 'thread',
+    input,
+    client_metadata: {
+      session_id: 'session',
+      'x-codex-window-id': windowId,
+      'x-codex-turn-metadata': JSON.stringify({
+        session_id: 'session',
+        thread_id: 'thread',
+        window_id: windowId,
+        context_window_id: 'context-' + windowId,
+        turn_id: 'turn-1',
+        request_kind: 'turn',
+      }),
+    },
+  };
+}
+
+async function inState(options, run) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'pirten-hook-test-'));
+  try {
+    await run({ ...options, stateDirectory: directory });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+function upstream(body, options, path = '/v1/responses') {
+  const ctx = { protocol: 'responses', path, provider, options, state: {} };
+  const clean = onRequest(body, ctx) ?? body;
+  const outgoing = onProvider(clean, ctx) ?? clean;
+  return { outgoing, ctx };
+}
+
+test('persistent counters recover history, separate windows, and skip compaction requests', () => {
+  return inState(defaultOptions, async options => {
+    const first = await countRequest(request(), { protocol: 'responses', agent: 'codex', options, session: 'session' });
+    assert.equal(first.__magpie_pirten_turn_limit_v1.attempts, 1);
+
+    const history = request('thread:0', [
+      { type: 'message', role: 'assistant', content: 'first reply' },
+      { role: 'user', content: 'next' },
+      { type: 'function_call', name: 'run', call_id: 'call-1', arguments: '{}' },
+    ]);
+    const recovered = await countRequest(history, { protocol: 'responses', agent: 'codex', options, session: 'session' });
+    assert.equal(recovered.__magpie_pirten_turn_limit_v1.attempts, 3);
+    assert.equal(recovered.__magpie_pirten_turn_limit_v1.modelItems, 2);
+
+    const compact = request('thread:0', [{ type: 'compaction', summary: 'short summary' }]);
+    compact.client_metadata['x-codex-turn-metadata'] = JSON.stringify({ session_id: 'session', thread_id: 'thread',
+      window_id: 'thread:0', context_window_id: 'context-thread:0', request_kind: 'compaction' });
+    const compacted = await countRequest(compact, { protocol: 'responses', agent: 'codex', options, session: 'session' });
+    assert.equal(compacted.__magpie_pirten_turn_limit_v1.attempts, 3);
+    assert.equal(compacted.__magpie_pirten_turn_limit_v1.compact, true);
+
+    const nextWindow = await countRequest(request('thread:1'), { protocol: 'responses', agent: 'codex', options, session: 'session' });
+    assert.equal(nextWindow.__magpie_pirten_turn_limit_v1.attempts, 1);
+  });
+});
+
+test('concurrent requests are serialized and history does not recount saved attempts', () => {
+  return inState(defaultOptions, async options => {
+    const context = { protocol: 'responses', agent: 'codex', options, session: 'session' };
+    const results = await Promise.all(Array.from({ length: 20 }, () => countRequest(request(), context)));
+    assert.deepEqual(results.map(item => item.__magpie_pirten_turn_limit_v1.attempts).sort((a, b) => a - b),
+      Array.from({ length: 20 }, (_, index) => index + 1));
+    const saved = await readdir(options.stateDirectory);
+    assert.equal(saved.filter(name => name.endsWith('.json')).length, 1);
+  });
+});
+
+test('saved input usage calibrates history growth and ignores an older late response', () =>
+  inState(defaultOptions, async options => {
+    const body1 = request('thread:0', [{ role: 'user', content: 'x'.repeat(1200) }]);
+    const ctx1 = { protocol: 'responses', options, session: 'session', success: true, state: {} };
+    const marked1 = await countRequest(body1, ctx1);
+    await countResponse({ status: 'completed', usage: { input_tokens: 100000 } }, ctx1);
+
+    const body2 = request('thread:0', [{ role: 'user', content: 'x'.repeat(1500) }]);
+    const ctx2 = { protocol: 'responses', options, session: 'session', success: true, state: {} };
+    const marked2 = await countRequest(body2, ctx2);
+    assert.equal(marked2.__magpie_pirten_turn_limit_v1.estimatedTokens,
+      100000 + marked2.__magpie_pirten_turn_limit_v1.serializedSize -
+        marked1.__magpie_pirten_turn_limit_v1.serializedSize);
+
+    const body3 = request('thread:0', [{ role: 'user', content: 'next incremental input' }]);
+    body3.previous_response_id = 'response-2';
+    const ctx3 = { protocol: 'responses', options, session: 'session', success: true, state: {} };
+    const marked3 = await countRequest(body3, ctx3);
+    assert.equal(marked3.__magpie_pirten_turn_limit_v1.estimatedTokens,
+      100000 + marked3.__magpie_pirten_turn_limit_v1.serializedSize);
+
+    await countResponse({ status: 'completed', usage: { input_tokens: 110000 } }, ctx2);
+    const [filename] = (await readdir(options.stateDirectory)).filter(name => name.endsWith('.json'));
+    const savedAfterLateResponse = JSON.parse(await readFile(path.join(options.stateDirectory, filename), 'utf8'));
+    assert.equal(savedAfterLateResponse.attempts, 3);
+    assert.equal(savedAfterLateResponse.inputTokens, 100000);
+
+    await countResponse({ status: 'completed', usage: { input_tokens: 125000 } }, ctx3);
+    const saved = JSON.parse(await readFile(path.join(options.stateDirectory, filename), 'utf8'));
+    assert.equal(saved.inputTokens, 125000);
+    assert.equal(saved.serializedSize, marked3.__magpie_pirten_turn_limit_v1.serializedSize);
+  }));
+
+test('default durable state follows Magpie user configuration instead of the plugin folder', async () => {
+  const configDirectory = await mkdtemp(path.join(os.tmpdir(), 'pirten-config-test-'));
+  const previous = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = configDirectory;
+  try {
+    const marked = await countRequest(request(), { protocol: 'responses', options: {}, session: 'session' });
+    assert.equal(marked.__magpie_pirten_turn_limit_v1.attempts, 1);
+    const stateDirectory = path.join(configDirectory, 'magpie', 'pirten-auto-compact');
+    const files = await readdir(stateDirectory);
+    assert.equal(files.filter(name => name.endsWith('.json')).length, 1);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = previous;
+    await rm(configDirectory, { recursive: true, force: true });
+  }
+});
+
+test('Codex rotation is stable for a window and changes on the next window', () => {
+  return inState({ ...defaultOptions, rotateIds: true }, async options => {
+    const ctx = { protocol: 'responses', agent: 'codex', options, session: 'session' };
+    const original = request();
+    const marked = await countRequest(original, ctx);
+    const first = upstream(marked, options).outgoing;
+    const repeated = upstream(await countRequest(request(), ctx), options).outgoing;
+    assert.equal(first.client_metadata.session_id, repeated.client_metadata.session_id);
+    assert.equal(first.client_metadata['x-codex-window-id'], repeated.client_metadata['x-codex-window-id']);
+    assert.notEqual(first.client_metadata.session_id, 'session');
+    const rotatedTurn = JSON.parse(first.client_metadata['x-codex-turn-metadata']);
+    assert.match(rotatedTurn.context_window_id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.equal(rotatedTurn.turn_id, 'turn-1');
+    assert.equal(JSON.parse(repeated.client_metadata['x-codex-turn-metadata']).context_window_id, rotatedTurn.context_window_id);
+    assert.notEqual(first.prompt_cache_key, 'thread');
+    assert.equal(first.client_metadata.thread_id, JSON.parse(first.client_metadata['x-codex-turn-metadata']).thread_id);
+    assert.equal(first.client_metadata['x-codex-window-id'], JSON.parse(first.client_metadata['x-codex-turn-metadata']).window_id);
+    assert.notEqual(first.client_metadata['x-codex-turn-metadata'], marked.client_metadata['x-codex-turn-metadata']);
+    assert.equal(original.client_metadata.session_id, 'session');
+
+    const next = upstream(await countRequest(request('thread:1'), ctx), options).outgoing;
+    assert.notEqual(next.client_metadata.session_id, first.client_metadata.session_id);
+    assert.notEqual(next.client_metadata['x-codex-window-id'], first.client_metadata['x-codex-window-id']);
+  });
+});
+
+test('native compaction signal is target-provider scoped and marks both SSE and JSON replies', () => {
+  return inState(defaultOptions, async options => {
+    const ctx = { protocol: 'responses', agent: 'codex', options, session: 'session' };
+    let body;
+    for (let attempt = 0; attempt < 78; attempt++) body = await countRequest(request(), ctx);
+    const stream = upstream(body, options).ctx;
+    const response = { status: 'completed', output: [{ type: 'message', role: 'assistant', content: 'done' }],
+      usage: { input_tokens: 40, output_tokens: 5, total_tokens: 45 } };
+    const completed = onEvent({ type: 'response.completed', response }, stream);
+    assert.equal(completed.response.usage.input_tokens, 40);
+    assert.equal(completed.response.usage.total_tokens, 1000000000);
+    assert.equal(onEvent({ type: 'response.completed', response }, { ...stream, provider: { id: 'other' } }), undefined);
+    const ordinary = { ...stream, state: { pirtenNativeCompaction: { version: 1, attempts: 1, modelItems: 0, estimatedTokens: 5 } } };
+    assert.equal(onResponse(response, { ...ordinary, status: 200 }), undefined);
+  });
+});
+
+test('token and model item limits signal, compaction does not signal again, and errors are normalized', () => {
+  return inState({ ...defaultOptions, tokenLimit: 180000, modelItemLimit: 78 }, async options => {
+    const tokenBody = request();
+    tokenBody.input = [{ role: 'user', content: 'x'.repeat(600000) }];
+    const marked = await countRequest(tokenBody, { protocol: 'responses', agent: 'codex', options, session: 'session' });
+    const { ctx } = upstream(marked, options);
+    const response = { status: 'completed', output: [], usage: { total_tokens: 10 } };
+    assert.equal(onResponse(response, { ...ctx, status: 200 }).usage.total_tokens, 1000000000);
+
+    const compact = request();
+    compact.client_metadata['x-codex-turn-metadata'] = JSON.stringify({ session_id: 'session', thread_id: 'thread',
+      window_id: 'thread:0', context_window_id: 'context-thread:0', request_kind: 'compaction' });
+    const compactBody = await countRequest(compact, { protocol: 'responses', agent: 'codex', options, session: 'session' });
+    const compactContext = upstream(compactBody, options).ctx;
+    assert.equal(onEvent({ type: 'response.completed', response }, compactContext), undefined);
+
+    const error = onEvent({ type: 'error', sequence_number: 8,
+      error: { code: 'session_turn_limit_exceeded', message: 'limit reached' } }, ctx);
+    assert.equal(error.error.code, 'context_length_exceeded');
+    assert.match(error.error.message, /session_turn_limit_exceeded.*limit reached/);
+    assert.ok(events.includes('response.completed'));
+    assert.ok(events.includes('error'));
+  });
+});
+
+test('malformed or unrelated requests do not receive a counter marker', async () => {
+  const result = await countRequest(request(), { protocol: 'chat', agent: 'codex', options: defaultOptions, session: 'session' });
+  assert.equal(result, undefined);
+  const missingWindow = { input: [], client_metadata: { session_id: 'session' } };
+  assert.equal(await countRequest(missingWindow, { protocol: 'responses', agent: 'codex', options: defaultOptions }), undefined);
+});
+
+test('persistent counters only include the selected Provider model namespace', async () =>
+  inState(defaultOptions, async options => {
+    const unrelated = request();
+    unrelated.model = 'other/gpt-6.3-astra';
+    assert.equal(await countRequest(unrelated, { protocol: 'responses', options, model: unrelated.model }), undefined);
+    const selected = request();
+    const result = await countRequest(selected, { protocol: 'responses', options, model: selected.model });
+    assert.equal(result.__magpie_pirten_turn_limit_v1.attempts, 1);
+
+    const custom = { ...request(), model: 'local-pirten/gpt' };
+    const customResult = await countRequest(custom, { protocol: 'responses',
+      options: { ...options, match: 'local-pirten', modelPrefix: 'local-pirten/' }, model: custom.model });
+    assert.equal(customResult.__magpie_pirten_turn_limit_v1.attempts, 1);
+
+    const transport = { ...request(), model: 'pirten-compact/model' };
+    const transportResult = await countRequest(transport, { protocol: 'responses',
+      options: { ...options, transportModels: ['model'] }, model: transport.model });
+    assert.equal(transportResult.__magpie_pirten_turn_limit_v1.attempts, 1);
+  }));
+
+test('provider rules keep independent model prefixes and can target multiple Providers', async () =>
+  inState({ providerRules: [
+    { match: 'https://free.pirten.com', modelPrefix: 'pirten/' },
+    { match: 'second-provider', modelPrefix: 'second/' },
+  ] }, async options => {
+    const first = { ...request(), model: 'pirten/model-a' };
+    const second = { ...request(), model: 'second/model-b' };
+    const unrelated = { ...request(), model: 'third/model-c' };
+    const context = model => ({ protocol: 'responses', options, model });
+    const firstResult = await countRequest(first, context(first.model));
+    const secondResult = await countRequest(second, context(second.model));
+    assert.equal(firstResult.__magpie_pirten_turn_limit_v1.attempts, 1);
+    assert.equal(secondResult.__magpie_pirten_turn_limit_v1.attempts, 1);
+    assert.equal(await countRequest(unrelated, context(unrelated.model)), undefined);
+    const saved = (await readdir(options.stateDirectory)).filter(name => name.endsWith('.json'));
+    assert.equal(saved.length, 2);
+  }));
+
+test('native compression can be disabled while history fallback and turn-error compatibility stay configurable', async () =>
+  inState({ autoCompact: false, fallbackTrim: false }, async options => {
+    const marked = await countRequest(request(), { protocol: 'responses', options });
+    const { outgoing, ctx } = upstream(marked, options);
+    const reply = { status: 'completed', output: [], usage: { input_tokens: 12, total_tokens: 12 } };
+    assert.equal(onResponse(reply, { ...ctx, status: 200 }), undefined);
+    assert.equal(onProvider(marked, ctx), undefined);
+    const error = onResponse({ error: limitError }, { ...ctx, status: 400 });
+    assert.equal(error.error.code, 'context_length_exceeded');
+    assert.equal(outgoing.__magpie_pirten_turn_limit_v1, undefined);
+  }));
+
+const success = { status: 'completed', output: [{ role: 'assistant', content: 'ok' }] };
+const limitError = { code: 'session_turn_limit_exceeded', message: 'Too many turns', request_id: 'req-1' };
+
+test('native thresholds use the supplied range, and model items are an independent opt-in', () =>
+  inState({ turnLimit: 80, tokenLimit: 200000 }, async options => {
+    const many = Array.from({ length: 80 }, () => ({ type: 'function_call' }));
+    const body = await countRequest(request('a', many), { protocol: 'responses', options });
+    const { ctx } = upstream(body, options);
+    const reply = (n, overrides = {}) => onResponse({ ...success, usage: { input_tokens: n, total_tokens: n } },
+      { ...ctx, status: 200, options: { ...options, ...overrides } });
+    assert.equal(reply(199999), undefined);
+    assert.equal(reply(200000).usage.total_tokens, 1000000000);
+    assert.equal(reply(180000, { tokenLimit: 220000 }).usage.input_tokens, 180000);
+    assert.equal(reply(10, { modelItemLimit: 81 }).usage.total_tokens, 1000000000);
+    ctx.state.pirtenNativeCompaction.attempts = 79;
+    assert.equal(reply(10), undefined);
+    ctx.state.pirtenNativeCompaction.attempts = 80;
+    assert.equal(reply(10).usage.total_tokens, 1000000000);
+    assert.equal(onResponse({ ...success, status: 'incomplete' }, { ...ctx, status: 200 }), undefined);
+    assert.equal(onResponse(success, { ...ctx, status: 503 }), undefined);
+  }));
+
+test('summary boundaries reset inferred replies, preserving the actual model item count', () => {
+  const items = [
+    { role: 'assistant' }, { type: 'function_call' }, { type: 'function_call_output' },
+    { type: 'compaction' }, { type: 'reasoning' }, { type: 'function_call' }, { type: 'function_call' },
+    { type: 'function_call_output' }, { role: 'assistant' }, { type: 'item_reference' },
+  ];
+  assert.deepEqual(historyUsage({ input: items }), { replies: 2, modelItems: 7 });
+  items.push({ role: 'user', content: [{ type: 'input_text', text:
+    'Another language model started to solve this problem and produced a summary of its thinking process. Continue.' }] });
+  assert.deepEqual(historyUsage({ input: items }), { replies: 0, modelItems: 7 });
+});
+
+test('compaction is never signalled again, including errors and unmarked legacy requests', () => {
+  const inputs = Array.from({ length: 80 }, () => ({ role: 'assistant', content: 'keep' }));
+  for (const [body, url] of [
+    [{ input: inputs }, '/v1/responses/compact?api-version=v1'],
+    [{ input: [...inputs, { type: 'compaction_trigger' }] }],
+    [{ input: [...inputs, { type: 'compaction_summary' }] }],
+    [{ input: inputs, metadata: JSON.stringify({ compaction: {} }) }],
+    [{ input: inputs, context_management: [{ type: 'compaction', compact_threshold: 180000 }] }],
+    [{ input: inputs, client_metadata: { 'x-codex-turn-metadata': JSON.stringify({ request_kind: 'compaction' }) } }],
+    [{ input: [...inputs, { role: 'user', content: 'You are doing a CONTEXT CHECKPOINT COMPACTION.' }] }],
+    [{ input: 'You are performing a CONTEXT CHECKPOINT COMPACTION.' }],
+  ]) {
+    const { outgoing, ctx } = upstream(body, {}, url);
+    assert.equal(outgoing, body);
+    assert.equal(onResponse({ error: limitError }, { ...ctx, status: 400 }), undefined);
+    assert.equal(onEvent({ type: 'response.failed', response: { error: limitError } }, ctx), undefined);
+  }
+});
+
+test('only the selected provider normalizes the exact turn error and consumes the marker', () => {
+  const body = { input: [], __magpie_pirten_turn_limit_v1: { version: 0 } };
+  const { outgoing, ctx } = upstream(body, {});
+  assert.deepEqual(outgoing, { input: [] });
+  const reply = { error: limitError };
+  assert.equal(onResponse(reply, { ...ctx, status: 400 }).error.request_id, 'req-1');
+  assert.equal(onResponse(reply, { ...ctx, status: 400 }).error.code, 'context_length_exceeded');
+  const failed = onEvent({ type: 'response.failed', response: reply }, ctx);
+  assert.equal(failed.response.error.code, 'context_length_exceeded');
+  assert.equal(onResponse(reply, { ...ctx, status: 400, provider: { id: 'other' } }), undefined);
+  assert.equal(onResponse({ error: { code: 'rate_limit_exceeded', message: limitError.code } },
+    { ...ctx, status: 429 }), undefined);
+});
+
+test('unrelated metadata, tool results and unselected routing attempts stay untouched', () =>
+  inState({ rotateIds: true }, async options => {
+    const input = [{ type: 'function_call_output', call_id: 'call', output: 'keep' }];
+    const original = request('thread:0', input);
+    original.metadata = JSON.stringify({ session_id: 'session', context_window_id: 'context', custom: 'keep' });
+    const marked = await countRequest(original, { protocol: 'responses', options });
+    const { outgoing, ctx } = upstream(marked, options);
+    const meta = JSON.parse(outgoing.metadata);
+    assert.equal(meta.session_id, outgoing.client_metadata.session_id);
+    assert.equal(meta.context_window_id, JSON.parse(outgoing.client_metadata['x-codex-turn-metadata']).context_window_id);
+    assert.equal(meta.custom, 'keep');
+    assert.deepEqual(outgoing.input, input);
+    assert.equal(onProvider(original, { ...ctx, provider: { id: 'other' } }), undefined);
+    const full = { ...ctx, options: { ...options, transportModels: ['model'] } };
+    assert.equal(onProvider(original, full), undefined);
+    const dedicated = { ...full, provider: { id: 'pirten-compact', account: 'plugin' } };
+    assert.deepEqual(onProvider(original, dedicated), outgoing);
+    assert.equal(onProvider(original, { ...dedicated, provider: { ...dedicated.provider, origin: 'https://other.example' } }), undefined);
+    assert.equal(onProvider(original, { ...dedicated, provider: { id: 'pirten-compact' } }), undefined);
+    const nextKey = await countRequest(original, { protocol: 'responses', options, key: { id: 'other' } });
+    assert.equal(nextKey.__magpie_pirten_turn_limit_v1.attempts, 1);
+    assert.notEqual(upstream(nextKey, options).outgoing.client_metadata.session_id, meta.session_id);
+  }));
+
+test('memory and prewarm are excluded while serialized Codex metadata remains usable', () =>
+  inState({ rotateIds: true }, async options => {
+    for (const request_kind of ['memory', 'prewarm']) {
+      const body = request();
+      body.client_metadata['x-codex-turn-metadata'] = JSON.stringify({ request_kind });
+      assert.equal(await countRequest(body, { protocol: 'responses', options }), undefined);
+    }
+    const body = request();
+    body.client_metadata = JSON.stringify(body.client_metadata);
+    const marked = await countRequest(body, { protocol: 'responses', options });
+    const { outgoing } = upstream(marked, options);
+    assert.notEqual(JSON.parse(outgoing.client_metadata).session_id, 'session');
+  }));
+
+test('the optional transport only sends credentials to the API base bound at login', async () => {
+  assert.deepEqual(await transport({}, {}), {});
+  const options = { transportModels: ['model'] };
+  for (const match of ['http://vendor.example', 'https://example.org?key=value', 'https://a@b.example', 'provider-id']) {
+    await assert.rejects(transport({}, { ...options, match }));
+  }
+  const { auth } = await transport({}, options);
+  const { metadata } = await auth.methods[0].authorize();
+  assert.equal(metadata.baseURL, 'https://free.pirten.com/v1');
+  const account = async () => ({ key: 'fixture', metadata });
+  const loader = await auth.loader(account);
+  await assert.rejects(loader.fetch('https://free.pirten.com.example.org/v1/responses', {}), /outside/);
+  await assert.rejects(loader.fetch('https://free.pirten.com/v1/../other', {}), /outside/);
+  const other = await transport({}, { ...options, match: 'https://other.example/api/v1' });
+  await assert.rejects(other.auth.loader(account), /Sign in/);
+});
