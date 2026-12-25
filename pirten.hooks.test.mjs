@@ -94,6 +94,24 @@ test('concurrent requests are serialized and history does not recount saved atte
   });
 });
 
+test('a busy counter respects the gateway deadline and cancellation without advancing state', () =>
+  inState(defaultOptions, async options => {
+    const ctx = { protocol: 'responses', options };
+    await countRequest(request(), ctx);
+    const { file } = ctx.state.pirtenCounterSample;
+    await writeFile(file + '.lock', 'owner');
+    const started = Date.now();
+    await assert.rejects(countRequest(request(), ctx), /busy/);
+    assert.ok(Date.now() - started < 1250);
+    const controller = new AbortController();
+    const pending = countRequest(request(), { ...ctx, signal: controller.signal });
+    setTimeout(() => controller.abort(), 20);
+    await assert.rejects(pending, /cancelled/);
+    assert.equal(await readFile(file + '.lock', 'utf8'), 'owner');
+    assert.equal(JSON.parse(await readFile(file, 'utf8')).attempts, 1);
+    assert.equal((await readdir(options.stateDirectory)).length, 2);
+  }));
+
 test('a later reservation alone does not discard a successful calibration', () =>
   inState(defaultOptions, async options => {
     const body1 = request('thread:0', [{ role: 'user', content: 'x'.repeat(1200) }]);

@@ -9,7 +9,8 @@ import {
 const MARKER = "__magpie_pirten_turn_limit_v1";
 const DEFAULT_TURN_LIMIT = 78;
 const LOCK_STALE_MS = 10000;
-const LOCK_WAIT_MS = 2000;
+// Leave headroom for returning to Magpie's default 1 s hook deadline.
+const STATE_BUDGET_MS = 750;
 
 function object(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -37,8 +38,14 @@ function defaultStateDirectory() {
   return path.join(config, "magpie", "pirten-auto-compact");
 }
 
-function abortIfNeeded(signal) {
+function checkBudget({ signal, deadline }) {
   if (signal?.aborted) throw new Error("The request was cancelled");
+  if (Date.now() >= deadline) throw new Error("The conversation counter is busy");
+}
+
+async function pauseForRetry(budget, delay) {
+  checkBudget(budget);
+  await new Promise(resolve => setTimeout(resolve, Math.min(delay, budget.deadline - Date.now())));
 }
 
 async function removeIfPresent(file) {
@@ -47,12 +54,11 @@ async function removeIfPresent(file) {
   }
 }
 
-async function withLock(lockPath, signal, callback) {
-  const deadline = Date.now() + LOCK_WAIT_MS;
+async function withLock(lockPath, budget, callback) {
   let pause = 5;
   let descriptor;
   for (;;) {
-    abortIfNeeded(signal);
+    checkBudget(budget);
     try {
       descriptor = await open(lockPath, "wx", 0o600);
       break;
@@ -67,20 +73,21 @@ async function withLock(lockPath, signal, callback) {
         if (statError.code === "ENOENT") continue;
         throw statError;
       }
-      if (Date.now() >= deadline) throw new Error("The conversation counter is busy");
-      await new Promise(resolve => setTimeout(resolve, pause));
-      pause = Math.min(50, pause * 2);
+      // Jitter keeps independent requests from retrying in lockstep.
+      await pauseForRetry(budget, 1 + Math.floor(Math.random() * pause));
+      pause = Math.min(25, pause * 2);
     }
   }
   try {
-    abortIfNeeded(signal);
+    checkBudget(budget);
     return await callback();
   } finally {
     try { await descriptor.close(); } finally { await removeIfPresent(lockPath); }
   }
 }
 
-async function atomicWrite(file, value, signal) {
+async function atomicWrite(file, value, budget) {
+  checkBudget(budget);
   const temporary = file + "." + process.pid + "." + randomBytes(8).toString("hex") + ".tmp";
   const descriptor = await open(temporary, "wx", 0o600);
   let pause = 10;
@@ -92,7 +99,7 @@ async function atomicWrite(file, value, signal) {
       await descriptor.close();
     }
     for (;;) {
-      abortIfNeeded(signal);
+      checkBudget(budget);
       try {
         await rename(temporary, file);
         return;
@@ -100,7 +107,7 @@ async function atomicWrite(file, value, signal) {
         const retryable = process.platform === "win32" && pause <= 160 &&
           ["EPERM", "EBUSY", "EACCES"].includes(error.code);
         if (!retryable) throw error;
-        await new Promise(resolve => setTimeout(resolve, pause));
+        await pauseForRetry(budget, pause);
         pause *= 2;
       }
     }
@@ -159,8 +166,8 @@ function uuidFrom(seed, purpose, scope) {
   return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) + "-" + hex.slice(16, 20) + "-" + hex.slice(20);
 }
 
-async function rotationIds(directory, identity, signal) {
-  return withLock(path.join(directory, "rotation-key.lock"), signal, async () => {
+async function rotationIds(directory, identity, budget) {
+  return withLock(path.join(directory, "rotation-key.lock"), budget, async () => {
     const file = path.join(directory, "rotation-key");
     let seed;
     try {
@@ -168,7 +175,7 @@ async function rotationIds(directory, identity, signal) {
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       seed = randomBytes(32);
-      await atomicWrite(file, seed.toString("hex"), signal);
+      await atomicWrite(file, seed.toString("hex"), budget);
     }
     if (seed.length !== 32) throw new Error("The session rotation key is invalid");
     const scope = [identity.key, identity.providerScope, identity.session, identity.thread, identity.window, identity.contextWindow];
@@ -184,6 +191,7 @@ async function rotationIds(directory, identity, signal) {
 }
 
 export async function onRequest(body, ctx) {
+  const budget = { signal: ctx.signal, deadline: Date.now() + STATE_BUDGET_MS };
   if (ctx.state) delete ctx.state.pirtenCounterSample;
   if (!object(body) || ctx.protocol !== "responses") return;
   const options = object(ctx.options) ? ctx.options : {};
@@ -201,8 +209,9 @@ export async function onRequest(body, ctx) {
     ? configuredLimit : DEFAULT_TURN_LIMIT;
   const directory = typeof options.stateDirectory === "string" && options.stateDirectory.length
     ? path.resolve(options.stateDirectory) : defaultStateDirectory();
+  checkBudget(budget);
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const rotation = options.rotateIds === true ? await rotationIds(directory, identity, ctx.signal) : undefined;
+  const rotation = options.rotateIds === true ? await rotationIds(directory, identity, budget) : undefined;
   if (options.autoCompact === false) {
     return { ...body, [MARKER]: { version: 1, rule, attempts: 0, compact: identity.compact, rotation } };
   }
@@ -217,7 +226,7 @@ export async function onRequest(body, ctx) {
   let estimateVerified = false;
   let compactSequence;
   let recovery = false;
-  const attempts = await withLock(file + ".lock", ctx.signal, async () => {
+  const attempts = await withLock(file + ".lock", budget, async () => {
     const previous = await savedState(file, limit);
     recovery = previous.phase === "failed";
     if (identity.compact) {
@@ -227,7 +236,7 @@ export async function onRequest(body, ctx) {
       compactSequence = (previous.compactSequence || 0) + 1;
       await atomicWrite(file, JSON.stringify({
         ...previous, version: 1, phase: "running", compactSequence,
-      }) + "\n", ctx.signal);
+      }) + "\n", budget);
       return previous.attempts;
     }
     if (incremental) {
@@ -239,7 +248,7 @@ export async function onRequest(body, ctx) {
     }
     const recovered = options.historyRecovery === false ? 0 : usage.replies;
     const next = Math.min(Number.MAX_SAFE_INTEGER, Math.max(previous.attempts, recovered) + 1);
-    await atomicWrite(file, JSON.stringify({ ...previous, version: 1, attempts: next }) + "\n", ctx.signal);
+    await atomicWrite(file, JSON.stringify({ ...previous, version: 1, attempts: next }) + "\n", budget);
     return next;
   });
   const state = ctx.state || (ctx.state = {});
@@ -266,6 +275,7 @@ export async function onRequest(body, ctx) {
 }
 
 export async function onResponse(reply, ctx) {
+  const budget = { signal: ctx.signal, deadline: Date.now() + STATE_BUDGET_MS };
   const sample = ctx.state?.pirtenCounterSample;
   if (!sample) return;
   // Magpie currently sends this hook the client-visible reply without the
@@ -279,7 +289,7 @@ export async function onResponse(reply, ctx) {
   const calibrated = completed && !sample.mayTrim && Number.isSafeInteger(inputTokens) && inputTokens > 0 &&
     (verified || signalled || inputTokens < tokenLimit(ctx.options));
   if (!sample.compactSequence && !calibrated && !signalled) return;
-  await withLock(sample.file + ".lock", ctx.signal, async () => {
+  await withLock(sample.file + ".lock", budget, async () => {
     const previous = await savedState(sample.file, Number.MAX_SAFE_INTEGER);
     if (sample.compactSequence) {
       if (previous.compactSequence !== sample.compactSequence || previous.phase !== "running") return;
@@ -305,6 +315,6 @@ export async function onResponse(reply, ctx) {
       }
       if (signalled && latest && !previous.compactSequence) previous.phase = "signalled";
     }
-    await atomicWrite(sample.file, JSON.stringify({ ...previous, version: 1 }) + "\n", ctx.signal);
+    await atomicWrite(sample.file, JSON.stringify({ ...previous, version: 1 }) + "\n", budget);
   });
 }
