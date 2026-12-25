@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -54,6 +54,20 @@ async function removeIfPresent(file) {
   }
 }
 
+async function reapStaleLock(lockPath, budget) {
+  const lock = await lstat(lockPath);
+  if (!lock.isFile() || Date.now() - lock.mtimeMs <= LOCK_STALE_MS) return false;
+  // Several hosts can observe the same abandoned lock. Serialize reclamation
+  // and recheck the identity before removing it, even after a long pause.
+  return withLock(lockPath + ".reap", budget, async () => {
+    const current = await lstat(lockPath);
+    checkBudget(budget);
+    if (current.dev !== lock.dev || current.ino !== lock.ino || current.mtimeMs !== lock.mtimeMs) return false;
+    await unlink(lockPath);
+    return true;
+  });
+}
+
 async function withLock(lockPath, budget, callback) {
   let pause = 5;
   let descriptor;
@@ -65,10 +79,7 @@ async function withLock(lockPath, budget, callback) {
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
       try {
-        if (Date.now() - (await stat(lockPath)).mtimeMs > LOCK_STALE_MS) {
-          await unlink(lockPath);
-          continue;
-        }
+        if (await reapStaleLock(lockPath, budget)) continue;
       } catch (statError) {
         if (statError.code === "ENOENT") continue;
         throw statError;
@@ -82,7 +93,17 @@ async function withLock(lockPath, budget, callback) {
     checkBudget(budget);
     return await callback();
   } finally {
-    try { await descriptor.close(); } finally { await removeIfPresent(lockPath); }
+    try {
+      const owned = await descriptor.stat();
+      const current = await lstat(lockPath);
+      if (owned.dev === current.dev && owned.ino === current.ino && Date.now() - owned.mtimeMs <= LOCK_STALE_MS) {
+        await removeIfPresent(lockPath);
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    } finally {
+      await descriptor.close();
+    }
   }
 }
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -110,6 +110,21 @@ test('a busy counter respects the gateway deadline and cancellation without adva
     assert.equal(await readFile(file + '.lock', 'utf8'), 'owner');
     assert.equal(JSON.parse(await readFile(file, 'utf8')).attempts, 1);
     assert.equal((await readdir(options.stateDirectory)).length, 2);
+  }));
+
+test('only the abandoned owner is removed when concurrent requests reclaim a stale lock', () =>
+  inState(defaultOptions, async options => {
+    const ctx = { protocol: 'responses', options };
+    await countRequest(request(), ctx);
+    const { file } = ctx.state.pirtenCounterSample;
+    for (const suffix of ['.lock', '.lock.reap']) {
+      await writeFile(file + suffix, 'abandoned');
+      await utimes(file + suffix, 1, 1);
+    }
+    const requests = Array.from({ length: 20 }, () => countRequest(request(), { protocol: 'responses', options }));
+    const counts = (await Promise.all(requests)).map(body => body.__magpie_pirten_turn_limit_v1.attempts);
+    assert.deepEqual(counts.sort((a, b) => a - b), Array.from({ length: 20 }, (_, i) => i + 2));
+    assert.deepEqual(await readdir(options.stateDirectory), [path.basename(file)]);
   }));
 
 test('a later reservation alone does not discard a successful calibration', () =>
