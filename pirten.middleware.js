@@ -76,6 +76,9 @@ export function providerRule(model, options = {}) {
     let prefix = typeof rule.modelPrefix === 'string' ? rule.modelPrefix.trim() : '';
     if (!prefix && !url) prefix = match + '/';
     if (!prefix && match === DEFAULT_ORIGIN) prefix = 'pirten/';
+    // A bare namespace must not capture a longer provider ID. Preserve
+    // explicit model-family prefixes and the legacy unqualified model case.
+    if (prefix && !prefix.includes('/') && model.includes('/')) prefix += '/';
     if (prefix && model.startsWith(prefix) && (!selected || prefix.length > selected.prefix.length)) {
       selected = { match, prefix, transport: false };
     }

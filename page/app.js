@@ -5,7 +5,7 @@
   const language = {
     zh: {
       title: 'Pirten 自动压缩', intro: '设置生效的 Provider、压缩阈值和可能影响提示缓存的处理方式。',
-      providersTitle: '生效的 Provider', providersHelp: '按 Provider ID 或 API origin 匹配。填写模型前缀可限定模型命名空间。',
+      providersTitle: '生效的 Provider', providersHelp: '按 Provider ID 或 API origin 匹配。前缀可填命名空间（如 pirten/）或模型系列（如 pirten/gpt-）。多条规则优先匹配最长前缀。',
       addProvider: '添加 Provider', providerMatch: 'Provider ID 或 API origin', modelPrefix: '模型前缀', needPrefix: '非默认 Pirten origin 需要填写模型前缀，供路由前请求计数使用。',
       providerPlaceholder: 'https://free.pirten.com', prefixPlaceholder: '自动推导', remove: '移除',
       compactTitle: 'Codex 原生压缩', compactHelp: '达限后通知 Codex 在下一次模型请求前压缩。', nativeToggle: '启用 Codex 原生压缩',
@@ -30,7 +30,7 @@
     },
     en: {
       title: 'Pirten Auto Compact', intro: 'Choose Providers, compaction thresholds, and handling that can affect prompt caching.',
-      providersTitle: 'Active Providers', providersHelp: 'Match by Provider ID or API origin. Set a model prefix to limit the model namespace.',
+      providersTitle: 'Active Providers', providersHelp: 'Match by Provider ID or API origin. Use a namespace (pirten/) or model family (pirten/gpt-). The longest prefix wins.',
       addProvider: 'Add Provider', providerMatch: 'Provider ID or API origin', modelPrefix: 'Model prefix', needPrefix: 'A model prefix is required for non-default Pirten origins so requests can be counted before routing.',
       providerPlaceholder: 'https://free.pirten.com', prefixPlaceholder: 'Detect automatically', remove: 'Remove',
       compactTitle: 'Codex native compaction', compactHelp: 'Notify Codex to compact before its next model request when a limit is reached.', nativeToggle: 'Enable Codex native compaction',
@@ -182,7 +182,6 @@
         throw new Error(dictionary.transportNeedsOrigin);
       }
       if (origin && origin !== config.defaults.match && !rule.modelPrefix) throw new Error(dictionary.needPrefix);
-      if (rule.modelPrefix && !rule.modelPrefix.endsWith('/')) rule.modelPrefix += '/';
     }
     const turnLimit = integerInput('turn-limit', 78, 80, dictionary.badTurn);
     const tokenLimit = integerInput('token-limit', 180000, 200000, dictionary.badToken);

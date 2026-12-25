@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import vm from 'node:vm';
+import { providerRule } from './pirten.middleware.js';
 import transport from './pirten.provider.mjs';
 
 const root = import.meta.dirname;
@@ -184,6 +185,22 @@ test('dedicated Provider settings accept the same endpoints and model IDs as log
     assert.deepEqual([...saved.transportModels], ['gpt', 'vendor/gpt']);
     const plugin = await transport({}, saved);
     assert.equal(plugin.auth.provider, 'pirten-compact');
+  }
+});
+
+test('saving preserves namespace boundaries, model families and legacy bare model prefixes', async () => {
+  const options = { providerRules: [
+    { match: 'first', modelPrefix: 'vendor' }, { match: 'second', modelPrefix: 'vendor/gpt-' },
+    { match: 'third', modelPrefix: 'bare-' },
+  ] };
+  let saved;
+  const { controls } = await openSettings(options, values => { saved = values; });
+  await controls.save.emit('click');
+  for (const rules of [options, saved]) {
+    assert.equal(providerRule('vendor/model', rules).match, 'first');
+    assert.equal(providerRule('vendor/gpt-5', rules).match, 'second');
+    assert.equal(providerRule('vendor2/model', rules), undefined);
+    assert.equal(providerRule('bare-model', rules).match, 'third');
   }
 });
 
