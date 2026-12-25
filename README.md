@@ -17,11 +17,11 @@ macOS 如果找不到 `magpie` 命令，可以在当前终端先定义下面的�
 magpie() { /Applications/magpie.app/Contents/MacOS/magpie "$@"; }
 ```
 
-安装后应看到一个异步请求 hook、四个中间件回调和一个 `Pirten 自动压缩` 页面。后续命令都假定当前目录仍是插件目录。若已注册旧版单文件插件或其他自动压缩插件，请检查是否存在重复处理。
+插件提供两个 Bun 异步回调（`onRequest` 和 `onResponse`）、四个网关中间件回调和一个 `Pirten 自动压缩` 页面。后续命令都假定当前目录仍是插件目录。若已注册旧版单文件插件或其他自动压缩插件，请检查是否存在重复处理。
 
 在 Magpie 的插件页面打开 `Pirten 自动压缩`，可以编辑生效的 Provider 列表。每条规则填写 Provider ID 或完整 API origin，并可以填写对应的模型前缀。页面使用 Magpie 的 `_magpie/bridge.js`、`magpie.ready`、`magpie.onTheme` 和 `magpie.options.get/set`，不读取用量、会话或本地文件，因此没有额外权限。
 
-页面里的「Codex 原生压缩」总开关控制达限信号。「本地历史裁剪兜底」和「按上下文窗口轮换 ID」分别控制会改写请求历史和上游会话标识的处理。需要完整同步轮换请求头时，在模型框填写上游模型 ID 并登录 `pirten-compact`。多条 Provider 规则都参与普通 Provider 匹配，`pirten-compact` 使用第一条 URL 规则配置的上游地址。
+「Codex 原生压缩」控制持久计数、用量校准及达限信号。「本地历史裁剪兜底」和「按上下文窗口轮换 ID」可以分别启用。只开裁剪时也可设置轮数和输入阈值。单独开启轮换只需持久化轮换种子。三个选项都关闭时，异步回调跳过状态读写，网关仍处理普通请求的轮次超限错误。
 
 ### 使用已有 Provider
 
@@ -60,22 +60,23 @@ magpie plugin options "$PWD" '{"match":"https://free.pirten.com","rotateIds":fal
 - 开启后，第一个窗口就使用随机种子派生的上游 ID。同一窗口的正常请求、重试和摘要请求保持相同映射。Codex 完成压缩并推进窗口后，下一次普通请求换一组 ID。客户端本地线程不变。
 - 同步的字段包括 `session_id`、`thread_id`、`window_id`、`context_window_id`、关联的 `prompt_cache_key`，以及 `Session-Id`、`Thread-Id`、`X-Codex-Window-Id`、`X-Codex-Turn-Metadata`。工具调用 ID 和用户正文保留。切换窗口时可能失去上游提示缓存。
 - 只开启 `rotateIds`、不配置 `transportModels` 时，已有 Provider 仅改写请求体，HTTP 头可能仍带原 ID。启用专用入口后，轮换只对该入口生效，回退到普通 Provider 时保留原 ID。
-- 专用入口使用 OpenAI Responses 和 Bearer API Key。它要求 `match` 为 HTTPS 地址，本地测试允许回环 HTTP。只写域名时默认使用 `/v1`，也可显式填写完整 API 基址。登录记录绑定该基址，改站点后需重新登录。插件不会从已有 Provider 读取密钥。
+- 专用入口使用 OpenAI Responses 和 Bearer API Key。登录和路由都取 `providerRules[0].match`。仅当省略 `providerRules` 时才读取顶层 `match`。第一条规则必须是 HTTPS 地址，本地测试允许 `http://127.0.0.1` 或 `http://[::1]` 加可选端口。地址需去掉凭据、查询参数和片段。只写 origin 时路径默认为 `/v1`，也可填写完整 API 基址。更换基址后需重新登录。
 
 ## 配置
 
 | 选项 | 默认值 | 含义 |
 | --- | --- | --- |
-| `match` | `https://free.pirten.com` | 兼容单 Provider 配置。多 Provider 场景使用页面中的 `providerRules`。URL 比较协议、域名、非默认端口，忽略路径，不匹配其他子域名。 |
-| `modelPrefix` | 从 `match` 推导 | 路由前计数使用的模型命名空间前缀。默认 Pirten URL 用 `pirten/`，Provider ID 默认用该 ID 加斜线。其他 URL 规则需要填写前缀，自定义别名也可显式设置。 |
+| `match` | `https://free.pirten.com` | 单 Provider 的 ID 或 URL。URL 匹配要求协议、域名和非默认端口相同，忽略路径。 |
+| `providerRules` | 由单条配置推导 | 多条 `{ "match": "…", "modelPrefix": "…" }` 组成的数组。配置数组后优先使用数组内的规则。 |
+| `modelPrefix` | 从 `match` 推导 | 默认 Pirten URL 用 `pirten/`，Provider ID 默认用该 ID 加斜线。其他 URL 需指定前缀。对带命名空间的模型，`pirten` 与 `pirten/` 等效，也可填 `pirten/gpt-` 限定系列。 |
 | `turnLimit` | `78` | 78 至 80 的整数。一次普通模型请求计一次，工具执行后的下一次模型请求也计数。 |
 | `tokenLimit` | `180000` | 180000 至 200000 的整数。上游 `usage.input_tokens` 或请求体估算值任一达限就触发。 |
-| `modelItemLimit` | `0` | 默认关闭。填正整数启用参考项目的额外保护，统计历史和本次成功输出中的助手消息、推理项、工具调用和条目引用。并行工具较多时可能早于轮次阈值触发。 |
+| `modelItemLimit` | `0` | 默认关闭。填 1 至 100000 的整数启用额外保护，统计历史和本次成功输出中的助手消息、推理项、工具调用和条目引用。并行工具较多时可能早于轮次阈值触发。 |
 | `historyRecovery` | `true` | 通过当前窗口历史补算安装前或停用期间的回复组。 |
 | `rotateIds` | `false` | 按 Codex 的原生上下文窗口轮换上游标识。 |
 | `autoCompact` | `true` | 是否通过成功响应通知 Codex 执行原生压缩。关闭后可单独使用本地历史裁剪。 |
-| `fallbackTrim` | `true` | 允许在缺少原生标记、关闭原生压缩或完整请求体估算已达输入阈值时本地裁剪历史。 |
-| `transportModels` | `[]` | 非空时注册专用的 Responses Provider。填上游模型 ID，省略 Magpie 路由前缀。 |
+| `fallbackTrim` | `true` | 缺少原生标记、关闭原生压缩、完整请求过大或文本摘要失败后重试时，尝试缩短历史。 |
+| `transportModels` | `[]` | 非空时注册专用 Provider。填写上游模型 ID 数组，省略 Magpie 路由前缀。ID 中禁止空白、逗号、控制字符，保留名 `__proto__`、`constructor`、`prototype` 无效。 |
 | `stateDirectory` | `$XDG_CONFIG_HOME/magpie/pirten-auto-compact/`，未设置时为 `~/.config/magpie/pirten-auto-compact/` | 存储计数、最近一次输入用量校准值及可选的本地随机种子。也可指定可写的绝对路径。 |
 | `signalTokens` | `1000000` | 告知 Codex 需要压缩的 `usage.total_tokens` 值，需高于客户端的自动压缩阈值。 |
 
@@ -92,11 +93,13 @@ magpie plugin options "$PWD" '{"match":"https://free.pirten.com","rotateIds":fal
 | 中间件 onResponse | 处理非流式 JSON 回复及 HTTP 错误。 |
 | [可选 Provider 的 fetch](./pirten.provider.mjs) | 将本次请求体里的 ID 同步到实际发出的 HTTP 头。 |
 
-普通请求计数取持久计数和历史回复组数的较大值再加一。连续推理、助手消息和并行调用合并为一个历史回复组。异步 hook 在路由前按 `modelPrefix` 筛选目标 Provider，计数覆盖它的客户端重试、失败和取消。Magpie 内部 Provider 回退不会重复计数。只有路由到匹配 Provider 的请求和回复会被改写。压缩、预热和记忆请求不增加普通请求计数。计数文件名为哈希，只记录计数与数字形式的最近输入用量校准值。文件和轮换种子存放在 Magpie 用户配置目录，不写入插件安装目录。开启轮换后请保留该目录中的 `rotation-key`，不要提交到版本库。
+普通请求计数取持久计数和历史回复组数的较大值再加一。连续推理、助手消息和并行调用合并为一个历史回复组。异步 hook 在路由前按 `modelPrefix` 筛选目标 Provider，计数覆盖它的客户端重试、失败和取消。Magpie 内部 Provider 回退不会重复计数。只有路由到匹配 Provider 的请求和回复会被改写。压缩、预热和记忆请求不增加普通请求计数。
+
+计数文件以哈希命名，保存请求序号、摘要状态和用量校准数据。文件和轮换种子默认存放在 Magpie 用户配置目录。开启轮换后请保留该目录中的 `rotation-key`。每次异步回调中的锁等待、退避和文件替换重试共享 750 毫秒预算。已开始的文件系统调用仍可能超过此时限。
 
 计数写入后，插件在后台分批检查状态目录。同一宿主持续使用同一目录时，每 24 小时最多启动一次清理，每次最多删除 64 个超过 90 天未更新的旧窗口计数文件。清理仅处理文件名和内容都符合已知格式的普通文件，跳过当前窗口、已加锁窗口和轮换种子。重新打开已清理的窗口会按现有历史恢复轮数，历史以外的请求次数和用量样本无法恢复。
 
-多条规则按最长模型前缀选择，同长度时优先选配置靠前的规则。每次路由尝试都会核对选中的 ID 或 origin。专用入口独立匹配。自定义站点的状态键现在包含目标站点，升级后首次使用这些站点时会重新按历史恢复计数，并重新派生启用轮换的 ID。
+多条规则按最长模型前缀选择，同长度时优先选配置靠前的规则。每次路由尝试都会核对选中的 ID 或 origin。专用入口独立匹配已配置的模型。自定义站点的状态键现在包含目标站点，升级后首次使用这些站点时会重新按历史恢复计数，并重新派生启用轮换的 ID。
 
 完整历史的校准基准和最近一次输入用量分别保存。完整历史只在相同窗口的历史增长时做差，`previous_response_id` 和 `conversation` 增量请求在最近一次用量上加当前增量。可能经过本地裁剪的请求跳过采样。旧版状态保留计数，首次取得完整样本后建立新基准。
 
@@ -108,7 +111,7 @@ Magpie 当前的异步响应 hook 只能看到客户端最终收到的回复，�
 
 - 估算包含指令、工具声明和历史。ASCII 约每 3 字符算 1 token，非 ASCII 按 UTF-16 单元估算，内嵌媒体另计。成功回复的实际输入用量会校准后续请求。长日志突然超出上游硬限制时，正常请求可能在返回成功信号前失败。
 - 对普通 Responses 请求，明确的 `session_turn_limit_exceeded` 会转换为 `context_length_exceeded` 并保留原错误信息。压缩请求自身的错误原样返回。错误转换不能保证恢复已被拒绝的会话。
-- 缺少稳定窗口标识的完整历史请求会使用本地摘录兜底，支持 Responses、Chat、Anthropic 和 Gemini。该路径优先保留系统指令、最新用户请求、最近工具调用和配对结果，必要时缩短超大工具输出。它有信息损失，也不会推进 Codex 本地窗口。
+- 本地裁剪支持 Responses、Chat、Anthropic 和 Gemini。完整历史即使有原生标记，原始估算达到输入阈值时也会先尝试裁剪。系统指令、最新用户任务、调用 ID、媒体及其他固定内容先占用预算。多个工具文本块共享剩余空间，计算包含 JSON 转义开销。受保护内容本身超限时仍可能被上游拒绝。摘录会损失信息，Codex 本地窗口仍需通过原生摘要推进。
 - 插件记录每个窗口的压缩状态。摘要失败后，如果 Codex 自行重试完整的文本摘要请求，开启的本地兜底会缩短历史，保留当前任务和末尾的摘要指令。首次摘要、增量请求、含不透明压缩项或引用的历史及 `/responses/compact` 端点均原样传递。若服务商持续拒绝摘要，客户端仍会收到错误。
 - 测试使用本地模拟上游。Pirten 的实际计数依据、是否接受摘要及轮换后的会话均未通过真实账号验证。请按服务商的额度和使用规则配置。
 
@@ -122,13 +125,16 @@ npm pack --dry-run
 
 单测使用 Node.js 22.16 或更高版本，无第三方依赖。集成测试另需 Magpie、Codex CLI 和 Bun。找不到程序时，可设置 `MAGPIE_TEST_BINARY`、`CODEX_TEST_BINARY`、`MAGPIE_TEST_BUN` 指向对应可执行文件。
 
-测试先复制 Magpie 和插件并检查便携数据目录，再使用独立的 HOME、CODEX_HOME、临时计数目录和本地模拟上游。集成测试还检查 Magpie 异步 `onResponse` 是否把真实模拟上游的 `usage.input_tokens` 持久化为校准样本。已在 macOS、Magpie 0.1.7457、Codex CLI 0.180.0 实测以下场景。
+测试先复制 Magpie 和插件并检查便携数据目录，再使用独立的 HOME、CODEX_HOME、临时计数目录和本地模拟上游。集成测试还检查 Magpie 异步 `onResponse` 是否把真实模拟上游的 `usage.input_tokens` 持久化为校准样本。已在 macOS、Magpie 0.1.7643、Bun 1.5.0 和 Codex CLI 0.180.0 实测以下场景。
 
 | 场景 | 观测结果 |
 | --- | --- |
 | 默认轮次，关闭轮换 | 80 次普通请求，第 79 次上游请求为摘要。输入项从 158 降到 83，Session ID 保持不变。 |
 | 上游报告 179999、180000 个输入 token | 客户端自身阈值设为 220000。第 3 次上游请求为摘要。三轮结束时 Codex 累计总量依次为 180001、1180001、1180025。 |
 | 首次摘要返回上下文超限 | Codex 重试时摘要输入项从 34 降到 17，成功后切换窗口并继续执行。 |
+| 普通请求通过 HTTP 400 或 SSE 报告轮次超限 | 当前轮失败，下一轮先摘要再继续，窗口切换成功。 |
+| 上游持续拒绝摘要 | 连续两轮均返回失败，每轮发起一次摘要请求。 |
+| 1500 个工具文本块，每块 140 个汉字 | 保留全部文本块结构，缩短内容后，模拟上游收到的请求估算为 73108 tokens。 |
 | 单次任务，开启完整轮换 | 157 次模拟工具调用，第 79、158 次上游请求为摘要。三个窗口普通请求计数依次为 78、78、2。请求头和请求体逐条核对一致。 |
 | 真实 Responses usage 持久化 | 每个窗口的状态文件均记录了模拟上游实际返回的 `input_tokens` 和对应请求大小。 |
 
