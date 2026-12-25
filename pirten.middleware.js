@@ -40,14 +40,51 @@ function providerRules(options) {
   return [{ match: options.match ?? DEFAULT_ORIGIN, modelPrefix: options.modelPrefix ?? '' }];
 }
 
-function matches(provider, options = {}) {
+export function providerRule(model, options = {}) {
+  if (typeof model !== 'string' || !model) return;
   const rules = providerRules(options);
-  if (isTransport(provider) && Array.isArray(options.transportModels) && options.transportModels.length) {
-    const expected = origin(rules[0]?.match ?? options.match);
-    const actual = origin(provider.origin);
-    if (expected && (!actual || actual === expected)) return true;
+  if (Array.isArray(options.transportModels) && options.transportModels.length) {
+    const prefix = ['pirten-compact/', 'pirten-compact-plugin/'].find(value => model.startsWith(value));
+    const match = origin(rules[0]?.match);
+    if (prefix && match) return { match, prefix, transport: true };
   }
-  return rules.some(rule => ruleMatches(provider, rule?.match));
+  let selected;
+  for (const rule of rules) {
+    if (typeof rule?.match !== 'string') continue;
+    const raw = rule.match.trim();
+    const url = raw.includes('://');
+    const match = url ? origin(raw) : raw;
+    if (!match) continue;
+    let prefix = typeof rule.modelPrefix === 'string' ? rule.modelPrefix.trim() : '';
+    if (!prefix && !url) prefix = match + '/';
+    if (!prefix && match === DEFAULT_ORIGIN) prefix = 'pirten/';
+    if (prefix && model.startsWith(prefix) && (!selected || prefix.length > selected.prefix.length)) {
+      selected = { match, prefix, transport: false };
+    }
+  }
+  return selected;
+}
+
+export function ruleAccepts(provider, rule) {
+  if (rule.transport) {
+    return isTransport(provider) && (!provider.origin || origin(provider.origin) === rule.match);
+  }
+  return !isTransport(provider) && ruleMatches(provider, rule.match);
+}
+
+function matches(ctx, body) {
+  const options = ctx.options || {};
+  const model = ctx.state?.pirtenModel || ctx.model || body?.model;
+  const rule = providerRule(model, options);
+  const marked = ctx.state?.[TURN_STATE]?.rule;
+  if (marked && (!rule || rule.prefix !== marked.prefix || rule.match !== marked.match ||
+      rule.transport !== marked.transport)) return false;
+  if (rule) return ruleAccepts(ctx.provider, rule);
+  // A qualified model belongs to a different namespace. Older clients may
+  // only provide a bare model ID or no model, with no prefix to select by.
+  if (typeof model === 'string' && model.includes('/')) return false;
+  return !isTransport(ctx.provider) && providerRules(options).some(entry =>
+    (!model || !entry?.modelPrefix) && ruleMatches(ctx.provider, entry?.match));
 }
 
 function threshold(value, min, max) {
@@ -368,7 +405,7 @@ function shrinkResults(rows, excess) {
 
 export function onProvider(body, ctx) {
   const options = ctx.options || {};
-  if (!matches(ctx.provider, options)) return;
+  if (!matches(ctx, body)) return;
   const native = ctx.state?.[TURN_STATE];
   if (ctx.protocol === 'responses' && native?.version === 1) {
     const originalBody = body;
@@ -467,6 +504,7 @@ function rotateCodexMetadata(body, rotation) {
 export function onRequest(body, ctx) {
   const state = ctx.state || (ctx.state = {});
   state[TURN_STATE] = undefined;
+  state.pirtenModel = ctx.model || body?.model;
   state.pirtenCompaction = isCompactionRequest(body, ctx.path);
   const kind = turnMetadata(body).request_kind;
   state.pirtenAuxiliary = kind !== undefined && kind !== 'turn';
@@ -486,7 +524,7 @@ function selectedProvider(ctx) {
   const endpoint = !path || /\/responses\/?$/.test(path);
   return endpoint && ctx.protocol === 'responses' && ctx.state?.pirtenCompaction === false &&
     !ctx.state.pirtenAuxiliary &&
-    matches(ctx.provider, ctx.options);
+    matches(ctx);
 }
 
 function turnLimitReached(response, state, options) {

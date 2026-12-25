@@ -6,7 +6,9 @@ import {
 import { rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { estimateTokens, historyUsage, isCompactionRequest, signalTokens, tokenLimit, turnMetadata } from "./pirten.middleware.js";
+import {
+  estimateTokens, historyUsage, isCompactionRequest, providerRule, signalTokens, tokenLimit, turnMetadata,
+} from "./pirten.middleware.js";
 
 const MARKER = "__magpie_pirten_turn_limit_v1";
 const DEFAULT_TURN_LIMIT = 78;
@@ -20,35 +22,6 @@ function object(value) {
 
 function id(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 1024 ? value : "";
-}
-
-function providerRules(options) {
-  if (Array.isArray(options.providerRules)) return options.providerRules;
-  return [{ match: options.match ?? "https://free.pirten.com", modelPrefix: options.modelPrefix ?? "" }];
-}
-
-function prefixForRule(rule) {
-  if (typeof rule?.modelPrefix === "string" && rule.modelPrefix.trim()) return rule.modelPrefix.trim();
-  if (typeof rule?.match !== "string") return "";
-  if (!rule.match.includes("://")) return rule.match.trim() + "/";
-  try {
-    const url = new URL(rule.match);
-    const port = url.port === "443" ? "" : url.port;
-    return url.protocol === "https:" && url.hostname.toLowerCase() === "free.pirten.com" && !port
-      ? "pirten/" : "";
-  } catch {
-    return "";
-  }
-}
-
-function providerModelPrefix(body, ctx, options) {
-  const model = id(ctx.model) || id(body.model);
-  if (!model) return;
-  const prefixes = providerRules(options).map(prefixForRule).filter(Boolean);
-  if (Array.isArray(options.transportModels) && options.transportModels.length) {
-    prefixes.push("pirten-compact/");
-  }
-  return prefixes.find(prefix => model.startsWith(prefix));
 }
 
 function identityOf(body, ctx, providerScope) {
@@ -215,8 +188,11 @@ async function rotationIds(directory, identity, signal) {
 export async function onRequest(body, ctx) {
   if (!object(body) || ctx.protocol !== "responses") return;
   const options = object(ctx.options) ? ctx.options : {};
-  const providerScope = providerModelPrefix(body, ctx, options);
-  if (!providerScope) return;
+  const rule = providerRule(id(ctx.model) || id(body.model), options);
+  if (!rule) return;
+  // Preserve the original default window key, and separate custom rules
+  // that reuse a prefix after the user changes their routing configuration.
+  const providerScope = rule.match === "https://free.pirten.com" ? rule.prefix : JSON.stringify(rule);
   const identity = identityOf(body, ctx, providerScope);
   if (!identity) return;
 
@@ -270,6 +246,7 @@ export async function onRequest(body, ctx) {
     ...body,
     [MARKER]: {
       version: 1,
+      rule,
       attempts,
       modelItems: usage.modelItems,
       estimatedTokens,

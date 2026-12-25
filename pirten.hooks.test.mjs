@@ -469,12 +469,46 @@ test('unrelated metadata, tool results and unselected routing attempts stay unto
     const full = { ...ctx, options: { ...options, transportModels: ['model'] } };
     assert.equal(onProvider(original, full), undefined);
     const dedicated = { ...full, provider: { id: 'pirten-compact', account: 'plugin' } };
-    assert.deepEqual(onProvider(original, dedicated), outgoing);
+    assert.equal(onProvider(original, dedicated), undefined);
+    const routed = await countRequest({ ...original, model: 'pirten-compact/model' },
+      { protocol: 'responses', options: full.options });
+    const dedicatedRoute = { ...dedicated, state: {} };
+    const clean = onRequest(routed, dedicatedRoute);
+    assert.notEqual(onProvider(clean, dedicatedRoute).client_metadata.session_id, 'session');
+    assert.equal(onProvider(clean, { ...dedicatedRoute, provider }), undefined);
+    assert.equal(onProvider(clean, { ...dedicatedRoute, provider: { ...dedicated.provider, origin: 'https://other.example' } }), undefined);
     assert.equal(onProvider(original, { ...dedicated, provider: { ...dedicated.provider, origin: 'https://other.example' } }), undefined);
     assert.equal(onProvider(original, { ...dedicated, provider: { id: 'pirten-compact' } }), undefined);
     const nextKey = await countRequest(original, { protocol: 'responses', options, key: { id: 'other' } });
     assert.equal(nextKey.__magpie_pirten_turn_limit_v1.attempts, 1);
     assert.notEqual(upstream(nextKey, options).outgoing.client_metadata.session_id, meta.session_id);
+  }));
+
+test('the longest matching prefix binds every fallback, signal, error and trim to one rule', () =>
+  inState({ rotateIds: true, providerRules: [
+    { match: 'second', modelPrefix: 'alias/' },
+    { match: 'https://FREE.PIRTEN.COM:443/v1', modelPrefix: 'alias/main/' },
+  ] }, async options => {
+    const history = Array.from({ length: 78 }, () => [{ role: 'user' }, { role: 'assistant' }]).flat();
+    const body = { ...request('multi', history), model: 'alias/main/gpt' };
+    const marked = await countRequest(body, { protocol: 'responses', options });
+    const { ctx, outgoing } = upstream(marked, options);
+    assert.notEqual(outgoing.client_metadata.session_id, 'session');
+    assert.ok(onResponse(success, { ...ctx, status: 200 }));
+    const fallback = { ...ctx, provider: { id: 'second' }, status: 200 };
+    assert.equal(onProvider(body, fallback), undefined);
+    assert.equal(onResponse(success, fallback), undefined);
+    assert.equal(onEvent({ type: 'response.completed', response: success }, fallback), undefined);
+    assert.equal(onResponse({ error: limitError }, { ...fallback, status: 400 }), undefined);
+    const other = { ...body, model: 'unrelated/gpt' };
+    const unmarked = upstream(other, options);
+    assert.equal(unmarked.outgoing, other);
+    assert.equal(onResponse({ error: limitError }, { ...unmarked.ctx, status: 400 }), undefined);
+    assert.ok(upstream(body, options).outgoing.input.length < body.input.length);
+    const changed = { ...options, providerRules: [{ match: 'second', modelPrefix: 'alias/main/' }] };
+    assert.equal(onProvider(body, { ...fallback, options: changed }), undefined);
+    const independent = await countRequest({ ...body, input: [] }, { protocol: 'responses', options: changed });
+    assert.equal(independent.__magpie_pirten_turn_limit_v1.attempts, 1);
   }));
 
 test('memory and prewarm are excluded while serialized Codex metadata remains usable', () =>
