@@ -313,16 +313,24 @@ test('unknown or mismatched final routes cannot inflate a later signal even when
     }
   }));
 
-test('default durable state follows Magpie user configuration instead of the plugin folder', async () => {
-  const configDirectory = await mkdtemp(path.join(os.tmpdir(), 'pirten-config-test-'));
+test('new profiles use auto-compact and upgraded profiles keep their original counters and rotation IDs', async () => {
+  const configDirectory = await mkdtemp(path.join(os.tmpdir(), 'auto-compact-config-test-'));
   const previous = process.env.XDG_CONFIG_HOME;
-  process.env.XDG_CONFIG_HOME = configDirectory;
   try {
-    const marked = await countRequest(request(), { protocol: 'responses', options: defaultOptions, session: 'session' });
-    assert.equal(marked.__magpie_pirten_turn_limit_v1.attempts, 1);
-    const stateDirectory = path.join(configDirectory, 'magpie', 'pirten-auto-compact');
-    const files = await readdir(stateDirectory);
-    assert.equal(files.filter(name => name.endsWith('.json')).length, 1);
+    for (const folder of ['auto-compact', 'pirten-auto-compact']) {
+      process.env.XDG_CONFIG_HOME = path.join(configDirectory, folder);
+      const parent = path.join(process.env.XDG_CONFIG_HOME, 'magpie');
+      const options = { ...defaultOptions, rotateIds: true };
+      const initial = folder === 'auto-compact' ? options : { ...options, stateDirectory: path.join(parent, folder) };
+      const first = await countRequest(request(), { protocol: 'responses', options: initial });
+      const next = await countRequest(request(), { protocol: 'responses', options });
+      assert.equal(first.__magpie_pirten_turn_limit_v1.attempts, 1);
+      assert.equal(next.__magpie_pirten_turn_limit_v1.attempts, 2);
+      assert.deepEqual(next.__magpie_pirten_turn_limit_v1.rotation, first.__magpie_pirten_turn_limit_v1.rotation);
+      assert.deepEqual(await readdir(parent), [folder]);
+      const files = await readdir(path.join(parent, folder));
+      assert.equal(files.filter(name => name.endsWith('.json')).length, 1);
+    }
   } finally {
     if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = previous;

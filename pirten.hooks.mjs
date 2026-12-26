@@ -35,10 +35,21 @@ function identityOf(body, ctx, providerScope) {
   return { key: id(ctx.key?.id), session, thread, window, contextWindow, providerScope, compact };
 }
 
-function defaultStateDirectory() {
+async function defaultStateDirectory() {
   const config = typeof process.env.XDG_CONFIG_HOME === "string" && process.env.XDG_CONFIG_HOME.length
     ? process.env.XDG_CONFIG_HOME : path.join(os.homedir(), ".config");
-  return path.join(config, "magpie", "pirten-auto-compact");
+  const directory = path.join(config, "magpie", "auto-compact");
+  const legacy = path.join(config, "magpie", "pirten-auto-compact");
+  // Keep existing counters and rotation seeds together across upgrades.
+  for (const candidate of [directory, legacy]) {
+    try {
+      await lstat(candidate);
+      return candidate;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  return directory;
 }
 
 function budgetError(signal) {
@@ -325,7 +336,7 @@ export async function onRequest(body, ctx) {
 
   const limit = turnLimit(options);
   const directory = typeof options.stateDirectory === "string" && options.stateDirectory.length
-    ? path.resolve(options.stateDirectory) : defaultStateDirectory();
+    ? path.resolve(options.stateDirectory) : await defaultStateDirectory();
   checkBudget(budget);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const rotation = options.rotateIds === true ? await rotationIds(directory, identity, budget) : undefined;
