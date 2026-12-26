@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { estimateTokens, historyUsage, onProvider } from './pirten.middleware.js';
 
 const provider = { id: 'pirten', origin: 'https://free.pirten.com' };
-const ctx = { protocol: 'responses', path: '/v1/responses', provider };
+const ctx = { protocol: 'responses', path: '/v1/responses', provider, options: { match: provider.origin } };
 const task = { role: 'user', content: '修改解析器，保留兼容性。' };
 const next = { role: 'user', content: '继续验证。' };
 

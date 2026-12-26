@@ -36,8 +36,16 @@ function ruleMatches(provider, match) {
   return !!expected && expected === origin(provider.origin);
 }
 
+const LEGACY_OPTIONS = [
+  'match', 'modelPrefix', 'turnLimit', 'turnThreshold', 'tokenLimit', 'tokenThreshold', 'modelItemLimit',
+  'autoCompact', 'fallbackTrim', 'rotateIds', 'historyRecovery', 'signalTokens', 'transportModels', 'stateDirectory',
+];
+
 function providerRules(options) {
   if (Array.isArray(options.providerRules)) return options.providerRules;
+  // Only old single-provider settings can imply a Pirten rule. Magpie may
+  // supply a service port even before the user configures a provider.
+  if (Object.hasOwn(options, 'providerRules') || !LEGACY_OPTIONS.some(key => Object.hasOwn(options, key))) return [];
   return [{ match: options.match ?? DEFAULT_ORIGIN, modelPrefix: options.modelPrefix ?? '' }];
 }
 

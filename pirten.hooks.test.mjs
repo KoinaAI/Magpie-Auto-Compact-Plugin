@@ -318,7 +318,7 @@ test('default durable state follows Magpie user configuration instead of the plu
   const previous = process.env.XDG_CONFIG_HOME;
   process.env.XDG_CONFIG_HOME = configDirectory;
   try {
-    const marked = await countRequest(request(), { protocol: 'responses', options: {}, session: 'session' });
+    const marked = await countRequest(request(), { protocol: 'responses', options: defaultOptions, session: 'session' });
     assert.equal(marked.__magpie_pirten_turn_limit_v1.attempts, 1);
     const stateDirectory = path.join(configDirectory, 'magpie', 'pirten-auto-compact');
     const files = await readdir(stateDirectory);
@@ -715,9 +715,25 @@ test('ordinary turns continue counting after remote compaction and with context 
     }
   }));
 
+test('an unconfigured installation skips counting, trimming and error mapping for every provider', async () => {
+  const input = Array.from({ length: 80 }, () => [{ role: 'user' }, { role: 'assistant' }]).flat();
+  for (const options of [{}, { pagePort: 34861 }, { extra: true }, { providerRules: [] },
+    { providerRules: null, match: provider.origin }, { providerRules: [], turnLimit: 1 }]) {
+    for (const target of [provider, { id: 'work' }]) {
+      const body = { ...request('new:0', input), model: target.id + '/model' };
+      const ctx = { protocol: 'responses', provider: target, options, status: 400 };
+      assert.equal(await countRequest(body, ctx), undefined);
+      assert.equal(onRequest(body, ctx), undefined);
+      assert.equal(onProvider(body, ctx), undefined);
+      assert.equal(onResponse({ error: limitError }, ctx), undefined);
+      assert.equal(onEvent({ type: 'error', error: limitError }, ctx), undefined);
+    }
+  }
+});
+
 test('only the selected provider normalizes the exact turn error and consumes the marker', () => {
   const body = { input: [], __magpie_pirten_turn_limit_v1: { version: 0 } };
-  const { outgoing, ctx } = upstream(body, {});
+  const { outgoing, ctx } = upstream(body, defaultOptions);
   assert.deepEqual(outgoing, { input: [] });
   const reply = { error: limitError };
   assert.equal(onResponse(reply, { ...ctx, status: 400 }).error.request_id, 'req-1');
