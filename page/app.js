@@ -75,6 +75,43 @@
     render();
   }
 
+  function providerIcon({ icon, title }) {
+    const mark = document.createElement('span');
+    mark.className = 'provider-icon';
+    mark.setAttribute('aria-hidden', 'true');
+    function showInitial() {
+      mark.className = 'provider-icon fallback';
+      mark.textContent = Array.from(title)[0].toUpperCase();
+    }
+
+    const src = icon?.src;
+    if (typeof src !== 'string' || !src.startsWith('data:image/')) {
+      showInitial();
+      return mark;
+    }
+    const image = document.createElement('img');
+    image.alt = '';
+    image.addEventListener('error', showInitial);
+    if (icon.mono) {
+      // Magpie's one-colour marks take the text colour of their row.
+      image.addEventListener('load', () => {
+        mark.replaceChildren();
+        mark.className = 'provider-icon mono';
+        mark.style.maskImage = 'url("' + src + '")';
+      });
+    }
+    image.src = src;
+    mark.append(image);
+    return mark;
+  }
+
+  function showRuleState(row, enabled) {
+    const state = enabled ? text.on : text.off;
+    row.button.classList.toggle('on', enabled);
+    row.button.setAttribute('aria-description', state);
+    row.button.title = [row.title, row.id === row.title ? '' : row.id, state].filter(Boolean).join(' · ');
+  }
+
   function updateControls() {
     const enabled = byId('enabled').checked;
     const native = byId('auto-compact').checked;
@@ -93,7 +130,7 @@
     byId('no-trigger').hidden = (limits && (tokens || turns)) || (native && Number(byId('item-limit').value) > 0);
     if (current) {
       current.button.setAttribute('aria-pressed', 'true');
-      current.button.classList.toggle('on', enabled);
+      showRuleState(current, enabled);
       byId('rule-description').textContent = current.id + ' · ' + (enabled ? text.on : text.off);
     } else {
       byId('empty').textContent = ready ? text.empty : busy ? text.loading : text.unavailable;
@@ -121,16 +158,15 @@
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'provider';
-      button.classList.toggle('on', (row.draft ?? config.policy(options, row.entry)).enabled);
       button.dataset.provider = row.id;
       button.setAttribute('aria-pressed', 'false');
-      button.title = row.title + ' · ' + row.id;
       const name = document.createElement('span');
       name.className = 'provider-name';
       name.textContent = row.title;
-      button.append(name);
+      button.append(providerIcon(row), name);
       button.addEventListener('click', () => select(row));
       row.button = button;
+      showRuleState(row, (row.draft ?? config.policy(options, row.entry)).enabled);
       list.append(button);
     }
     select(visible.includes(current) ? current : visible[0]);
@@ -154,8 +190,9 @@
         records.push(row);
         matches.push(row);
       }
+      const name = provider.name?.trim() || id;
       for (const row of matches) {
-        const name = provider.name || id;
+        row.icon = provider.icon;
         row.title = matches.length > 1 ? name + ' · ' + (row.entry.modelPrefix || id + '/') : name;
         visible.push(row);
       }

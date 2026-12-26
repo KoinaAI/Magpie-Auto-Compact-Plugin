@@ -20,6 +20,7 @@ const config = context.AutoCompactConfig;
 class PageElement {
   children = [];
   dataset = {};
+  style = {};
   listeners = {};
   classList = { toggle() {} };
   value = '';
@@ -145,6 +146,39 @@ test('only enabled providers with visible models can be selected, and a fresh in
   await save();
   assert.equal(policy('work/gpt'), undefined);
   assert.equal(host.options.providerRules[0].turnLimit, 5);
+});
+
+test('provider logos use Magpie pictures or initials, follow the current rule and stay out of saved settings', async () => {
+  const mono = { src: 'data:image/svg+xml;base64,PHN2Zy8+', mono: true };
+  const color = { src: 'data:image/png;base64,iVBORw0KGgo=' };
+  const { controls, host, input, save, refresh } = await openSettings({}, {
+    providers: [
+      { id: 'work', name: 'Office', icon: mono }, { id: 'studio', icon: color },
+      { id: 'local', name: ' 本地' }, { id: 'custom', icon: { src: 'https://example.org/icon.png' } },
+    ],
+    listed: ['work', 'studio', 'local', 'custom'],
+  });
+  const buttons = controls['provider-list'].children;
+  const [work, studio, local, custom] = buttons.map(button => button.children[0]);
+  assert.equal(buttons[0].children[1].textContent, 'Office');
+  assert.equal(work['aria-hidden'], 'true');
+  work.children[0].emit('load');
+  assert.equal(work.style.maskImage, 'url("' + mono.src + '")');
+  assert.equal(studio.children[0].src, color.src);
+  assert.equal(studio.children[0].alt, '');
+  studio.children[0].emit('error');
+  assert.equal(studio.textContent, 'S');
+  assert.equal(local.textContent, '本');
+  assert.equal(custom.textContent, 'C');
+  assert.equal(buttons[0]['aria-description'], '未启用规则');
+  input('enabled', true);
+  assert.equal(buttons[0]['aria-description'], '已启用规则');
+  await save();
+  assert.equal(host.options.providerRules[0].match, 'work');
+  assert.equal('icon' in host.options.providerRules[0], false);
+  delete host.providers[0].icon;
+  await refresh();
+  assert.equal(controls['provider-list'].children[0].children[0].textContent, 'O');
 });
 
 test('disabled, unknown and legacy URL rules stay in place through saves, resets and reactivation', async () => {
