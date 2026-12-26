@@ -554,6 +554,66 @@ test('native compression can be disabled while history fallback and turn-error c
 const success = { status: 'completed', output: [{ role: 'assistant', content: 'ok' }] };
 const limitError = { code: 'session_turn_limit_exceeded', message: 'Too many turns', request_id: 'req-1' };
 
+test('per-provider thresholds, switches and rotation follow the selected route through both reply formats', () =>
+  inState({ autoCompact: false, turnLimit: 1, tokenLimit: 1, providerRules: [
+    { match: 'alpha', autoCompact: true, turnLimit: 3, tokenLimitEnabled: false, signalTokens: 900000, rotateIds: true },
+    { match: 'beta', autoCompact: true, turnLimitEnabled: false, tokenLimit: 8000, signalTokens: 600000 },
+    { match: 'off', enabled: false, autoCompact: true, rotateIds: true },
+    { match: 'items', autoCompact: true, turnLimitEnabled: false, tokenLimitEnabled: false, modelItemLimit: 1 },
+  ] }, async options => {
+    async function send(id, tokens) {
+      const body = { ...request(), model: id + '/model' };
+      const hook = { protocol: 'responses', options };
+      const marked = await countRequest(body, hook);
+      const ctx = { ...hook, state: {}, provider: { id }, status: 200 };
+      const clean = onRequest(marked ?? body, ctx) ?? body;
+      const outgoing = onProvider(clean, ctx) ?? clean;
+      const response = { ...success, usage: { input_tokens: tokens, output_tokens: 1, total_tokens: tokens + 1 } };
+      const json = onResponse(response, ctx);
+      const event = onEvent({ type: 'response.completed', response }, ctx);
+      assert.deepEqual(json, event?.response);
+      assert.equal(onResponse(response, { ...ctx, provider: { id: 'other' } }), undefined);
+      await countResponse(json ?? response, hook);
+      return { signal: json?.usage.total_tokens, outgoing, ctx };
+    }
+    const first = await send('alpha', 400000);
+    assert.equal(first.signal, undefined);
+    assert.notEqual(first.outgoing.client_metadata.session_id, 'session');
+    const other = await send('beta', 7999);
+    assert.equal(other.signal, undefined);
+    assert.equal(other.outgoing.client_metadata.session_id, 'session');
+    assert.equal(onResponse({ error: limitError }, { ...other.ctx, status: 400 }), undefined);
+    assert.equal((await send('beta', 8000)).signal, 600000);
+    assert.equal((await send('alpha', 5)).signal, undefined);
+    options.providerRules.reverse();
+    const third = await send('alpha', 5);
+    assert.equal(third.signal, 900000);
+    assert.deepEqual(third.outgoing.client_metadata, first.outgoing.client_metadata);
+    assert.equal((await send('items', 1)).signal, 1000000);
+    assert.equal((await send('off', 500000)).signal, undefined);
+    assert.equal((await send('unknown', 500000)).signal, undefined);
+    const files = (await readdir(options.stateDirectory)).filter(name => name.endsWith('.json'));
+    assert.equal(files.length, 3);
+    const states = await Promise.all(files.map(async name => JSON.parse(await readFile(path.join(options.stateDirectory, name)))));
+    assert.ok(states.every(row => row.phase === 'signalled'));
+  }));
+
+test('provider policy edits preserve counters and entirely disabled triggers skip the counter', () =>
+  inState({ providerRules: [{ match: 'pirten', turnLimit: 99, historyRecovery: false }] }, async options => {
+    const rule = options.providerRules[0];
+    const count = () => countRequest(request('window', [{ role: 'assistant' }]), { protocol: 'responses', options });
+    assert.equal((await count()).__magpie_pirten_turn_limit_v1.attempts, 1);
+    rule.turnLimit = 2;
+    assert.ok(onResponse(success, { ...upstream(await count(), options).ctx, status: 200 }));
+    rule.turnLimitEnabled = false;
+    rule.tokenLimitEnabled = false;
+    assert.equal(await count(), undefined);
+    rule.rotateIds = true;
+    const rotationOnly = await count();
+    assert.equal(rotationOnly.__magpie_pirten_turn_limit_v1.attempts, 0);
+    assert.notEqual(upstream(rotationOnly, options).outgoing.client_metadata.session_id, 'session');
+  }));
+
 test('all eight feature combinations preserve independent rotation, trimming and signalling', async () => {
   const history = Array.from({ length: 78 }, () => [{ role: 'user' }, { role: 'assistant' }]).flat();
   for (const autoCompact of [false, true]) {
@@ -589,7 +649,8 @@ test('native thresholds use the supplied range, and model items are an independe
       { ...ctx, status: 200, options: { ...options, ...overrides } });
     assert.equal(reply(199999), undefined);
     assert.equal(reply(200000).usage.total_tokens, 1000000);
-    assert.equal(reply(180000, { tokenLimit: 220000 }).usage.input_tokens, 180000);
+    assert.equal(reply(180000, { tokenLimit: 220000 }), undefined);
+    assert.equal(reply(220000, { tokenLimit: 220000 }).usage.input_tokens, 220000);
     assert.equal(reply(10, { modelItemLimit: 81 }).usage.total_tokens, 1000000);
     ctx.state.pirtenNativeCompaction.attempts = 79;
     assert.equal(reply(10), undefined);

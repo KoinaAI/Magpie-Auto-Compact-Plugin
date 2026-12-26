@@ -44,6 +44,7 @@
     // endpoint used for login when saving an unrelated setting.
     if (!rules.length) rules = [{}];
     return rules.map(rule => ({
+      ...rule,
       match: typeof rule?.match === 'string' ? rule.match.trim() : '',
       modelPrefix: typeof rule?.modelPrefix === 'string' ? rule.modelPrefix.trim() : '',
     }));
@@ -57,8 +58,8 @@
       match: rules[0].match,
       providerRules: rules,
       autoCompact: source.autoCompact !== false,
-      turnLimit: safeInteger(source.turnLimit ?? source.turnThreshold, 78, 80, defaults.turnLimit),
-      tokenLimit: safeInteger(source.tokenLimit ?? source.tokenThreshold, 180000, 200000, defaults.tokenLimit),
+      turnLimit: safeInteger(source.turnLimit ?? source.turnThreshold, 1, 0, defaults.turnLimit),
+      tokenLimit: safeInteger(source.tokenLimit ?? source.tokenThreshold, 1, 0, defaults.tokenLimit),
       modelItemLimit: safeInteger(source.modelItemLimit, 0, 100000, defaults.modelItemLimit),
       historyRecovery: source.historyRecovery !== false,
       rotateIds: source.rotateIds === true,

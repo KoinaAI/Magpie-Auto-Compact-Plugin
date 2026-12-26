@@ -120,14 +120,36 @@ test('replaying the full transcript preserves the prefix until the next crossing
   assert.deepEqual(compact(144).slice(2), tools(144).slice(-12 * 6));
 });
 
-test('configured upper boundaries take effect and invalid values revert to defaults', () => {
+test('custom thresholds extend beyond the old range and invalid values revert to defaults', () => {
   const high = { ...ctx, options: { turnThreshold: 80, tokenThreshold: 200000 } };
   assert.equal(onProvider({ input: messages(79) }, high), undefined);
   assert.ok(onProvider({ input: messages(80) }, high));
   const body = { input: [{ role: 'user', content: '字'.repeat(185000) }, ...messages(2), next] };
   assert.equal(onProvider(body, high), undefined);
-  assert.ok(onProvider(body, { ...ctx, options: { tokenThreshold: 250000 } }));
-  assert.ok(onProvider({ input: messages(78) }, { ...ctx, options: { turnThreshold: 100 } }));
+  assert.equal(onProvider(body, { ...ctx, options: { tokenThreshold: 250000 } }), undefined);
+  assert.equal(onProvider({ input: messages(78) }, { ...ctx, options: { turnThreshold: 100 } }), undefined);
+  assert.ok(onProvider(body, { ...ctx, options: { tokenThreshold: -1 } }));
+  assert.ok(onProvider({ input: messages(78) }, { ...ctx, options: { turnThreshold: 1.5 } }));
+});
+
+test('unmarked histories use only the selected provider’s active limits, including small turn limits', () => {
+  const options = { providerRules: [
+    { match: 'turns', turnLimit: 4, tokenLimitEnabled: false },
+    { match: 'context', turnLimitEnabled: false, tokenLimit: 6000 },
+    { match: 'neither', turnLimitEnabled: false, tokenLimitEnabled: false },
+    { match: 'raw', fallbackTrim: false, turnLimit: 1, tokenLimit: 20 },
+  ] };
+  const trim = (id, input) => onProvider({ model: id + '/x', input }, { ...ctx, provider: { id }, options });
+  const long = [task, { type: 'function_call', call_id: 'a' },
+    { type: 'function_call_output', call_id: 'a', output: '字'.repeat(18000) }];
+  assert.equal(trim('turns', long), undefined);
+  assert.equal(trim('turns', [...messages(3), next]), undefined);
+  assert.ok(trim('turns', [...messages(4), next]).input.length < 9);
+  assert.equal(trim('context', [...messages(10), next]), undefined);
+  assert.ok(estimateTokens(trim('context', long)) < 6000);
+  for (const id of ['neither', 'raw']) assert.equal(trim(id, [...messages(99), ...long]), undefined);
+  assert.ok(onProvider({ input: [...messages(4), next] }, { ...ctx, provider: { id: 'turns' }, options }));
+  assert.equal(onProvider({ input: long }, { ...ctx, provider: { id: 'turns' }, options }), undefined);
 });
 
 test('token threshold includes the tool schema and instructions, with fewer than 78 rounds', () => {

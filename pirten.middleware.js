@@ -42,7 +42,8 @@ function providerRules(options) {
 }
 
 export function transportEndpoint(options) {
-  const match = providerRules(options)[0]?.match;
+  // Older installations used the first rule as the dedicated login target.
+  const match = options.transportBaseURL ?? providerRules(options)[0]?.match;
   const base = origin(match);
   if (!base || !(base.startsWith('https://') || /^http:\/\/(127\.0\.0\.1|\[::1\])(:\d+)?$/.test(base))) return;
   return { match: match.trim(), origin: base };
@@ -63,7 +64,9 @@ export function providerRule(model, options = {}) {
       const endpoint = transportEndpoint(options);
       const name = model.slice(prefix.length);
       if (!endpoint || !options.transportModels.some(value => transportModel(value) === name)) return;
-      return { match: endpoint.origin, prefix, transport: true };
+      const entry = transportRule(options);
+      if (entry) return { match: endpoint.origin, prefix, transport: true, entry };
+      return;
     }
   }
   let selected;
@@ -80,10 +83,28 @@ export function providerRule(model, options = {}) {
     // explicit model-family prefixes and the legacy unqualified model case.
     if (prefix && !prefix.includes('/') && model.includes('/')) prefix += '/';
     if (prefix && model.startsWith(prefix) && (!selected || prefix.length > selected.prefix.length)) {
-      selected = { match, prefix, transport: false };
+      selected = { match, prefix, transport: false, entry: rule };
     }
   }
   return selected;
+}
+
+export function transportRule(options) {
+  const rules = providerRules(options);
+  if (options.transportBaseURL == null) return rules[0];
+  return rules.find(rule => rule?.match === 'pirten-compact' || rule?.match === 'pirten-compact-plugin');
+}
+
+// Keep policy out of the request marker and the durable counter key. A
+// threshold edit must not start a new window or change its rotation IDs.
+export function ruleOptions(options, entry) {
+  if (!entry || entry.enabled === false) return;
+  return {
+    ...options,
+    ...entry,
+    turnLimit: entry.turnLimit ?? entry.turnThreshold ?? options.turnLimit ?? options.turnThreshold,
+    tokenLimit: entry.tokenLimit ?? entry.tokenThreshold ?? options.tokenLimit ?? options.tokenThreshold,
+  };
 }
 
 export function ruleAccepts(provider, rule) {
@@ -93,39 +114,40 @@ export function ruleAccepts(provider, rule) {
   return !isTransport(provider) && ruleMatches(provider, rule.match);
 }
 
-function matches(ctx, body) {
+function matchedOptions(ctx, body) {
   const options = ctx.options || {};
   const model = ctx.state?.pirtenModel || ctx.model || body?.model;
   const rule = providerRule(model, options);
   const marked = ctx.state?.[TURN_STATE]?.rule;
   if (marked && (!rule || rule.prefix !== marked.prefix || rule.match !== marked.match ||
-      rule.transport !== marked.transport)) return false;
-  if (rule) return ruleAccepts(ctx.provider, rule);
+      rule.transport !== marked.transport)) return;
+  if (rule) return ruleAccepts(ctx.provider, rule) ? ruleOptions(options, rule.entry) : undefined;
   // A qualified model belongs to a different namespace. Older clients may
   // only provide a bare model ID or no model, with no prefix to select by.
-  if (typeof model === 'string' && model.includes('/')) return false;
-  return !isTransport(ctx.provider) && providerRules(options).some(entry =>
+  if (isTransport(ctx.provider) || (typeof model === 'string' && model.includes('/'))) return;
+  const entry = providerRules(options).find(entry =>
     (!model || !entry?.modelPrefix) && ruleMatches(ctx.provider, entry?.match));
+  return ruleOptions(options, entry);
 }
 
-function threshold(value, min, max) {
-  return Number.isSafeInteger(value) && value >= min && value <= max ? value : min;
+function positive(value, fallback) {
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
 export function turnLimit(options = {}) {
-  return threshold(options.turnLimit ?? options.turnThreshold, 78, 80);
+  return options.turnLimitEnabled === false ? Infinity : positive(options.turnLimit ?? options.turnThreshold, 78);
 }
 
 export function tokenLimit(options = {}) {
-  return threshold(options.tokenLimit ?? options.tokenThreshold, 180000, 200000);
+  return options.tokenLimitEnabled === false ? Infinity : positive(options.tokenLimit ?? options.tokenThreshold, 180000);
 }
 
 export function modelItemLimit(options = {}) {
-  return threshold(options.modelItemLimit, 0, 100000);
+  return options.modelItemLimit <= 100000 ? positive(options.modelItemLimit, 0) : 0;
 }
 
 export function signalTokens(options) {
-  return Number.isSafeInteger(options?.signalTokens) && options.signalTokens > 0 ? options.signalTokens : 1000000;
+  return positive(options?.signalTokens, 1000000);
 }
 
 // Count serialized fields too (tool definitions, instructions, argument JSON).
@@ -318,9 +340,10 @@ function plan(groups, fixedTokens, options, recovery) {
     const retry = recovery && !triggered && i === groups.length - 1;
     if (!retry && turns < maxTurns && fixedTokens + tokens + reserve < maxTokens) continue;
     triggered = true;
-    const keepTurns = retry ? Math.min(KEEP_TURNS, Math.floor(turns / 2)) : KEEP_TURNS;
+    const keepTurns = Math.min(KEEP_TURNS, Math.floor((retry ? turns : maxTurns) / 2));
     const target = Math.max(0, Math.min(KEEP_TOKENS, maxTokens - fixedTokens - EXCERPT_CHARS));
-    while (start < i && (turns > keepTurns || tokens > target)) {
+    const end = keepTurns === 0 && turns > 0 ? i + 1 : i;
+    while (start < end && (turns > keepTurns || tokens > target)) {
       const old = groups[start++];
       turns -= old.turn;
       if (old.pinned) continue;
@@ -480,18 +503,19 @@ function fitResults(body, key, limit, note) {
 }
 
 export function onProvider(body, ctx) {
-  const options = ctx.options || {};
-  if (!matches(ctx, body)) return;
+  const options = matchedOptions(ctx, body);
+  if (!options) return;
   const native = ctx.protocol === 'responses' ? ctx.state?.[TURN_STATE] : undefined;
   let changed;
   if (options.rotateIds === true && native?.rotation &&
-      (!options.transportModels?.length || isTransport(ctx.provider))) {
+      (!options.transportModels?.length || options.transportBaseURL != null || isTransport(ctx.provider))) {
     changed = rotateCodexMetadata(body, native.rotation);
   }
   // A successful reply is needed for a native signal. Protect oversized
   // full requests before sending, and keep rotation even if trimming skips.
   const oversized = !native?.compact && native?.serializedSize >= tokenLimit(options);
-  if (options.fallbackTrim !== false && (!native || options.autoCompact === false || oversized || native.recovery)) {
+  const limitsEnabled = options.turnLimitEnabled !== false || options.tokenLimitEnabled !== false;
+  if (limitsEnabled && options.fallbackTrim !== false && (!native || options.autoCompact === false || oversized || native.recovery)) {
     return trimHistory(changed ?? body, ctx, options, native?.recovery) ?? changed;
   }
   return changed;
@@ -587,12 +611,12 @@ export function onRequest(body, ctx) {
   return clean;
 }
 
-function selectedProvider(ctx) {
+function responseOptions(ctx) {
   const path = typeof ctx.path === 'string' ? ctx.path.split('?')[0] : '';
   const endpoint = !path || /\/responses\/?$/.test(path);
   return endpoint && ctx.protocol === 'responses' && ctx.state?.pirtenCompaction === false &&
     !ctx.state.pirtenAuxiliary &&
-    matches(ctx);
+    matchedOptions(ctx);
 }
 
 function turnLimitReached(response, state, options) {
@@ -611,11 +635,11 @@ function turnLimitReached(response, state, options) {
     state.serializedSize >= limit || inputTokens >= limit;
 }
 
-function signalledResponse(response, ctx) {
+function signalledResponse(response, ctx, options) {
   const state = ctx.state?.[TURN_STATE];
-  if (!state || state.attempts < 1 || !turnLimitReached(response, state, ctx.options || {})) return;
+  if (!state || state.attempts < 1 || !turnLimitReached(response, state, options)) return;
   const usage = response.usage && typeof response.usage === 'object' ? response.usage : {};
-  const signal = signalTokens(ctx.options);
+  const signal = signalTokens(options);
   return {
     ...response,
     usage: {
@@ -654,11 +678,13 @@ function normalizedTurnLimitError(error) {
 export const events = ['response.completed', 'response.failed', 'error'];
 
 export function onEvent(event, ctx) {
-  if (!selectedProvider(ctx) || !event || typeof event !== 'object') return;
+  const options = responseOptions(ctx);
+  if (!options || !event || typeof event !== 'object') return;
   if (event.type === 'response.completed') {
-    const response = signalledResponse(event.response, ctx);
+    const response = signalledResponse(event.response, ctx, options);
     if (response) return { ...event, response };
   }
+  if (options.turnLimitEnabled === false) return;
   if (event.type === 'response.failed' && isTurnLimitError(event.response?.error)) {
     return { ...event, response: { ...event.response, error: normalizedTurnLimitError(event.response.error) } };
   }
@@ -673,11 +699,13 @@ export function onEvent(event, ctx) {
 }
 
 export function onResponse(reply, ctx) {
-  if (!selectedProvider(ctx) || !reply || typeof reply !== 'object') return;
+  const options = responseOptions(ctx);
+  if (!options || !reply || typeof reply !== 'object') return;
   if (ctx.status >= 200 && ctx.status < 300) {
-    const response = signalledResponse(reply, ctx);
+    const response = signalledResponse(reply, ctx, options);
     if (response) return response;
   }
+  if (options.turnLimitEnabled === false) return;
   if (isTurnLimitError(reply.error)) return { ...reply, error: normalizedTurnLimitError(reply.error) };
   if (reply.type === 'response.failed' && isTurnLimitError(reply.response?.error)) {
     return { ...reply, response: { ...reply.response, error: normalizedTurnLimitError(reply.response.error) } };

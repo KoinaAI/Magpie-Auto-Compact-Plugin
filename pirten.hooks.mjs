@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   DEFAULT_ORIGIN, INTERNAL_MARKER, estimateTokens, historyUsage, isCompactionRequest,
-  providerRule, ruleAccepts, signalTokens, tokenLimit, turnLimit, turnMetadata,
+  modelItemLimit, providerRule, ruleAccepts, ruleOptions, signalTokens, tokenLimit, turnLimit, turnMetadata,
 } from "./pirten.middleware.js";
 
 const LOCK_STALE_MS = 10000;
@@ -308,10 +308,15 @@ export async function onRequest(body, ctx) {
   const budget = { signal: ctx.signal, deadline: Date.now() + STATE_BUDGET_MS };
   if (ctx.state) delete ctx.state.pirtenCounterSample;
   if (!object(body) || ctx.protocol !== "responses") return;
-  const options = object(ctx.options) ? ctx.options : {};
-  if (options.autoCompact === false && options.rotateIds !== true) return;
-  const rule = providerRule(id(ctx.model) || id(body.model), options);
-  if (!rule) return;
+  const config = object(ctx.options) ? ctx.options : {};
+  const selected = providerRule(id(ctx.model) || id(body.model), config);
+  if (!selected) return;
+  const { entry, ...rule } = selected;
+  const options = ruleOptions(config, entry);
+  if (!options) return;
+  const count = options.autoCompact !== false && (options.turnLimitEnabled !== false ||
+    options.tokenLimitEnabled !== false || modelItemLimit(options) > 0);
+  if (!count && options.rotateIds !== true) return;
   // Preserve the original default window key, and separate custom rules
   // that reuse a prefix after the user changes their routing configuration.
   const providerScope = rule.match === DEFAULT_ORIGIN ? rule.prefix : JSON.stringify(rule);
@@ -324,7 +329,7 @@ export async function onRequest(body, ctx) {
   checkBudget(budget);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const rotation = options.rotateIds === true ? await rotationIds(directory, identity, budget) : undefined;
-  if (options.autoCompact === false) {
+  if (!count) {
     return { ...body, [INTERNAL_MARKER]: { version: 1, rule, attempts: 0, compact: identity.compact, rotation } };
   }
   const key = createHash("sha256").update(JSON.stringify([
@@ -339,7 +344,7 @@ export async function onRequest(body, ctx) {
   let compactSequence;
   let recovery = false;
   const attempts = await withLock(file + ".lock", budget, async () => {
-    const previous = await savedState(file, limit);
+    const previous = await savedState(file, Number.isFinite(limit) ? limit : 0);
     recovery = previous.phase === "failed";
     if (identity.compact) {
       // The host delivers completion asynchronously. A retried checkpoint
@@ -358,7 +363,7 @@ export async function onRequest(body, ctx) {
       estimatedTokens = previous.fullInputTokens + (serializedSize - previous.fullSize);
       estimateVerified = previous.fullVerified === true;
     }
-    const recovered = options.historyRecovery === false ? 0 : usage.replies;
+    const recovered = options.historyRecovery === false || options.turnLimitEnabled === false ? 0 : usage.replies;
     const next = Math.min(Number.MAX_SAFE_INTEGER, Math.max(previous.attempts, recovered) + 1);
     await atomicWrite(file, JSON.stringify({ ...previous, version: 1, attempts: next }) + "\n", budget);
     return next;
@@ -368,7 +373,10 @@ export async function onRequest(body, ctx) {
   // trimmed history. Never pair its original size with a shortened prompt.
   const mayTrim = !incremental && options.fallbackTrim !== false &&
     (recovery || serializedSize >= tokenLimit(options));
-  state.pirtenCounterSample = { file, attempts, serializedSize, compactSequence, incremental, mayTrim, rule };
+  state.pirtenCounterSample = {
+    file, attempts, serializedSize, compactSequence, incremental, mayTrim, rule,
+    signal: signalTokens(options), inputLimit: tokenLimit(options),
+  };
   // Maintenance failures must never change the outcome of a request.
   void sweepCounters(directory, file).catch(() => {});
   return {
@@ -401,11 +409,11 @@ export async function onResponse(reply, ctx) {
   const inputTokens = reply?.usage?.input_tokens;
   // The middleware raises only the total. A genuine high usage report can
   // reach the configured value without the gateway having sent a signal.
-  const signal = signalTokens(ctx.options);
+  const signal = sample.signal;
   const signalled = completed && reply.usage?.total_tokens === signal &&
     inputTokens + reply.usage.output_tokens < signal;
   const calibrated = completed && !sample.mayTrim && Number.isSafeInteger(inputTokens) && inputTokens > 0 &&
-    (verified || signalled || inputTokens < tokenLimit(ctx.options));
+    (verified || signalled || inputTokens < sample.inputLimit);
   if (!sample.compactSequence && !calibrated && !signalled) return;
   await withLock(sample.file + ".lock", budget, async () => {
     const previous = await savedState(sample.file, Number.MAX_SAFE_INTEGER);

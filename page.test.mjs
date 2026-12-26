@@ -239,9 +239,9 @@ test('manifest, page and gateway agree on defaults, boundaries and legacy thresh
   const { providerRules, ...defaults } = config.defaults;
   assert.deepEqual(JSON.parse(JSON.stringify(defaults)), magpie.options);
   assert.equal(defaults.match, DEFAULT_ORIGIN);
-  assert.deepEqual(providerRule('pirten/gpt', { providerRules }), providerRule('pirten/gpt', magpie.options));
+  assert.equal(providerRule('pirten/gpt', { providerRules }).prefix, providerRule('pirten/gpt', magpie.options).prefix);
   for (const [key, read, min, max] of [
-    ['turnLimit', turnLimit, 78, 80], ['tokenLimit', tokenLimit, 180000, 200000],
+    ['turnLimit', turnLimit, 1, Number.MAX_SAFE_INTEGER], ['tokenLimit', tokenLimit, 1, Number.MAX_SAFE_INTEGER],
     ['modelItemLimit', modelItemLimit, 0, 100000], ['signalTokens', signalTokens, 1, Number.MAX_SAFE_INTEGER],
   ]) {
     assert.equal(read(), defaults[key]);
@@ -273,8 +273,8 @@ test('page config normalizes thresholds, provider rules and model names', async 
     { match: 'pirten', modelPrefix: 'pirten' },
     { match: 'https://free.pirten.com', modelPrefix: '' },
   ]);
-  assert.equal(values.turnLimit, 78);
-  assert.equal(values.tokenLimit, 180000);
+  assert.equal(values.turnLimit, 99);
+  assert.equal(values.tokenLimit, 1);
   assert.equal(values.modelItemLimit, 0);
   assert.deepEqual(JSON.parse(JSON.stringify(values.transportModels)), ['gpt-5.4', 'gpt-5.3']);
   assert.equal(values.rotateIds, true);
