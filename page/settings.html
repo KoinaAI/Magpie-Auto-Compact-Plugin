@@ -135,19 +135,22 @@
           <label class="field" for="state-directory">
             <span data-copy="stateDirectory">状态目录</span>
             <input id="state-directory" type="text" spellcheck="false">
-            <small data-copy="stateHelp">所有供应商共用，留空时使用 Magpie 用户配置目录。</small>
+            <small data-copy="stateHelp">按供应商记录请求轮数、输入量和压缩状态。留空时使用 Magpie 的默认配置目录。</small>
           </label>
-          <div id="transport-settings">
+          <section id="transport-settings" aria-labelledby="transport-title">
+            <h3 id="transport-title" data-copy="transportTitle">专用入口（可选）</h3>
+            <p data-copy="transportIntro">只用自动压缩时，下面两项留空即可。需要同步轮换请求头和请求体中的会话 ID 时再填写。</p>
             <label class="field" for="transport-url">
-              <span data-copy="transportURL">专用入口的 API 地址</span>
+              <span data-copy="transportURL">上游 API 地址</span>
               <input id="transport-url" type="text" spellcheck="false" placeholder="https://api.example.com/v1">
+              <small data-copy="transportURLHelp">使用 HTTPS 地址。本机回环地址也支持 HTTP。</small>
             </label>
             <label class="field" for="transport-models">
-              <span data-copy="transportModels">专用入口的模型</span>
-              <textarea id="transport-models" rows="2" spellcheck="false" placeholder="gpt-5.4"></textarea>
-              <small data-copy="transportHelp">同步轮换请求头和请求体的 ID 时才需要填写。使用 HTTPS 或本机回环 HTTP 地址，每行一个模型 ID。保存后在 Magpie 的「供应商」中登录 Magpie Auto Compact。</small>
+              <span data-copy="transportModels">模型 ID（每行一个）</span>
+              <textarea id="transport-models" rows="2" spellcheck="false" placeholder="gpt-5.4" aria-describedby="transport-help"></textarea>
             </label>
-          </div>
+            <p id="transport-help" data-copy="transportHelp">保存后，在「供应商」中登录 Magpie Auto Compact。回到这里刷新列表，为该入口启用规则并打开「按上下文窗口轮换 ID」。</p>
+          </section>
         </div>
       </details>
       <footer class="actions">

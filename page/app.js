@@ -19,9 +19,13 @@
     rotateHelp: 'May reduce cache hits. Regular providers rotate IDs in the request body only.',
     items: 'Model output items', itemsHelp: '0 disables this limit. Reasoning and parallel tool calls count separately.',
     signal: 'Compaction signal (total_tokens)', signalHelp: 'Set above the Codex threshold. The displayed total includes this signal.',
-    shared: 'Plugin settings', stateDirectory: 'State directory', stateHelp: 'Shared by all providers. Leave empty for the Magpie config directory.',
-    transportURL: 'Dedicated API base URL', transportModels: 'Dedicated models',
-    transportHelp: 'To rotate header and body IDs together, use HTTPS or loopback HTTP and enter one model ID per line. Save, then sign in to Magpie Auto Compact under Providers.',
+    shared: 'Plugin settings', stateDirectory: 'State directory',
+    stateHelp: 'Stores request counts, input usage and compaction status per provider. Leave blank to use the Magpie config directory.',
+    transportTitle: 'Dedicated provider (optional)',
+    transportIntro: 'Leave both fields blank for automatic compaction alone. Configure them to rotate session IDs in headers and the request body together.',
+    transportURL: 'Upstream API base URL', transportURLHelp: 'Use HTTPS. Loopback addresses also support HTTP.',
+    transportModels: 'Model IDs (one per line)',
+    transportHelp: 'Save, then sign in to Magpie Auto Compact under Providers. Refresh this list, enable rules for that provider and turn on “Rotate IDs per context window”.',
     noTrigger: 'No compaction trigger is enabled.', reset: 'Reset this rule', save: 'Save settings',
   };
   const messages = {

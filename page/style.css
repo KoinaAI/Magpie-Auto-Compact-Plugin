@@ -98,7 +98,6 @@ h2 { font-size: 14px; font-weight: 620; line-height: 1.35; }
 .switch input:checked + .switch-track { background: var(--page-accent); }
 .switch input:checked + .switch-track::after { transform: translateX(16px); }
 .switch input:focus-visible + .switch-track { outline: 2px solid var(--page-fg); outline-offset: 2px; }
-#transport-settings .field { margin-top: 13px; }
 .field textarea { min-height: 54px; resize: vertical; overflow-x: hidden; overflow-wrap: anywhere; font-family: var(--magpie-mono, ui-monospace, SFMono-Regular, Menlo, monospace); }
 .switch:has(input:disabled) { opacity: .5; cursor: default; }
 .inline-note { margin: 0 0 12px; color: var(--page-muted); font-size: 12px; }
@@ -144,6 +143,10 @@ h2 { font-size: 14px; font-weight: 620; line-height: 1.35; }
 .advanced > summary + .toggle-row { border-top: 0; }
 .advanced > .field-grid { margin: 0 var(--inset) var(--inset); padding-top: 14px; border-top: 1px solid var(--page-line); }
 .shared-fields { padding: var(--inset); }
+#transport-settings { margin-top: var(--inset); padding-top: var(--inset); border-top: 1px solid var(--page-line); }
+#transport-settings h3 { margin: 0; font-size: 13px; font-weight: 600; }
+#transport-settings p { margin-top: 5px; color: var(--page-muted); font-size: 12px; }
+#transport-settings .field { margin-top: 13px; }
 .actions { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 4px 1px; }
 .status { min-height: 20px; color: var(--page-muted); font-size: 12px; overflow-wrap: anywhere; }
 .status.bad { color: var(--page-danger); }
