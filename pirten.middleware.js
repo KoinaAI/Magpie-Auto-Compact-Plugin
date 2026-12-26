@@ -350,8 +350,9 @@ function plan(groups, fixedTokens, options, recovery) {
     triggered = true;
     const keepTurns = Math.min(KEEP_TURNS, Math.floor((retry ? turns : maxTurns) / 2));
     const target = Math.max(0, Math.min(KEEP_TOKENS, maxTokens - fixedTokens - EXCERPT_CHARS));
-    const end = keepTurns === 0 && turns > 0 ? i + 1 : i;
-    while (start < end && (turns > keepTurns || tokens > target)) {
+    // Even with a one-turn limit, keep the current call and its result
+    // together until another group has arrived to take their place.
+    while (start < i && (turns > keepTurns || tokens > target)) {
       const old = groups[start++];
       turns -= old.turn;
       if (old.pinned) continue;

@@ -152,6 +152,18 @@ test('unmarked histories use only the selected provider’s active limits, inclu
   assert.equal(onProvider({ input: long }, { ...ctx, provider: { id: 'turns' }, options }), undefined);
 });
 
+test('a one-turn fallback keeps the latest tool batch and current task intact', () => {
+  const options = { providerRules: [{ match: 'pirten', turnLimit: 1, tokenLimitEnabled: false }] };
+  const trim = input => onProvider({ input }, { ...ctx, options });
+  assert.equal(trim([task, ...tools(1)]), undefined);
+  const history = tools(3);
+  const result = trim([task, ...history]);
+  assert.equal(result.input[0], task);
+  assert.deepEqual(result.input.slice(-6), history.slice(-6));
+  assert.ok(result.input.length < history.length);
+  assert.equal(trim([...messages(2), next]).input.at(-1), next);
+});
+
 test('token threshold includes the tool schema and instructions, with fewer than 78 rounds', () => {
   const body = {
     instructions: 'i'.repeat(30000),
