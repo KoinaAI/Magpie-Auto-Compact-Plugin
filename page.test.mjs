@@ -401,6 +401,9 @@ test('manifest, page and gateway agree on defaults, boundaries and legacy thresh
 test('the bootstrap opens the service through Magpie web or its desktop loopback port', async () => {
   const { magpie } = manifest;
   assert.equal(magpie.name, 'Magpie 自动压缩插件');
+  assert.equal(magpie.page.title, 'Auto Compact');
+  assert.equal(magpie.page.titles.zh, '自动压缩');
+  assert.match(await read(magpie.page.icon), /<svg\b/);
   assert.equal(magpie.page.file, 'page/index.html');
   assert.deepEqual(magpie.permissions, ['providers:list']);
   assert.match(await read(magpie.page.file), /_magpie\/bridge\.js/);

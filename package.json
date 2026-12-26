@@ -13,9 +13,11 @@
   "keywords": ["magpie", "magpie-middleware", "codex", "auto-compaction"],
   "magpie": {
     "name": "Magpie 自动压缩插件",
+    "icon": "https://raw.githubusercontent.com/KoinaAI/Magpie-Auto-Compact-Plugin/main/page/icon.svg",
     "page": {
-      "title": "Magpie Auto Compact",
-      "titles": { "zh": "Magpie 自动压缩插件" },
+      "title": "Auto Compact",
+      "titles": { "zh": "自动压缩" },
+      "icon": "page/icon.svg",
       "service": { "port": 34861, "option": "pagePort" },
       "file": "page/index.html"
     },
