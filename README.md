@@ -180,4 +180,8 @@ npm pack --dry-run
 
 </details>
 
-计数和压缩逻辑参考了 [magpie-chat-turn-limit](https://github.com/xiangyu5230/magpie-chat-turn-limit) 和 [magpie-pirten-handoff](https://github.com/jay511992/magpie-pirten-handoff/tree/ef24f49242dd27c72065bd0fb499a72d76d0382c)。原作者的版权声明见 [MIT 许可证](./LICENSE)。
+计数和压缩逻辑参考了 [magpie-chat-turn-limit](https://github.com/xiangyu5230/magpie-chat-turn-limit) 和 [magpie-pirten-handoff](https://github.com/jay511992/magpie-pirten-handoff/tree/ef24f49242dd27c72065bd0fb499a72d76d0382c)。
+
+## 许可证
+
+本项目采用 [GNU AGPL v3.0](./LICENSE)。沿用的第三方代码保留[原作者的 MIT 版权声明](./THIRD_PARTY_NOTICES.md)。

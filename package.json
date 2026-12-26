@@ -1,10 +1,11 @@
 {
   "name": "magpie-pirten-fix",
   "version": "0.1.0",
+  "license": "AGPL-3.0-only",
   "description": "Provider-scoped Codex auto-compaction and optional session ID rotation for Magpie",
   "type": "module",
   "main": "./pirten.provider.mjs",
-  "files": ["page", "pirten.middleware.js", "pirten.hooks.mjs", "pirten.provider.mjs", "pirten.middleware.test.mjs", "pirten.hooks.test.mjs", "page.test.mjs", "test/*.mjs", "README.md", "LICENSE"],
+  "files": ["page", "pirten.middleware.js", "pirten.hooks.mjs", "pirten.provider.mjs", "pirten.middleware.test.mjs", "pirten.hooks.test.mjs", "page.test.mjs", "test/*.mjs", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
   "scripts": {
     "test": "node --test pirten.middleware.test.mjs pirten.hooks.test.mjs page.test.mjs",
     "test:integration": "node test/native-compaction.integration.mjs"
