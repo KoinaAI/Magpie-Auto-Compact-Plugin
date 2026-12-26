@@ -1,6 +1,11 @@
 {
   "name": "magpie-auto-compact-plugin",
   "version": "0.1.0",
+  "author": { "name": "KoinaAI", "url": "https://github.com/KoinaAI" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KoinaAI/Magpie-Auto-Compact-Plugin.git"
+  },
   "license": "AGPL-3.0-only",
   "description": "Magpie 自动压缩插件，按供应商配置 Codex 的轮数和上下文限制",
   "type": "module",
