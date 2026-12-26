@@ -1,4 +1,6 @@
 /state/
+/page/active-providers.json
+/page/providers-*.tmp
 /node_modules/
 *.tgz
 .DS_Store

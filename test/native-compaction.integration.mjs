@@ -246,32 +246,25 @@ function runMagpie(binary, args, env, cwd, input) {
   return result.stdout;
 }
 
-async function reservePorts() {
-  const servers = [createServer(), createServer()];
-  try {
-    for (const server of servers) {
-      server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
-    }
-    return servers.map(server => server.address().port);
-  } finally {
-    await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
-  }
+async function reservePort() {
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address();
+  await new Promise(resolve => server.close(resolve));
+  return port;
 }
 
-async function checkProviders(binary, env, root, baseUrl, pagePort) {
-  const page = 'http://127.0.0.1:' + pagePort + '/';
+async function checkProviders(binary, env, root, baseUrl, plugin) {
+  const catalogFile = path.join(plugin, 'page', 'active-providers.json');
   const catalogs = [];
   async function checkCatalog(expected) {
     // The gateway reloads its provider list asynchronously after a CLI change.
     let listed;
     for (let attempt = 0; attempt < 60; attempt++) {
       try {
-        const response = await fetch(page + 'enabled', { headers: { Origin: 'null' }, signal: AbortSignal.timeout(2000) });
-        if (response.ok) {
-          listed = (await response.json()).sort();
-          if (listed.join() === expected.join()) break;
-        }
+        listed = JSON.parse(readFileSync(catalogFile, 'utf8')).ids.sort();
+        if (listed.join() === expected.join()) break;
       } catch (error) {
         listed = error.message;
       }
@@ -281,7 +274,7 @@ async function checkProviders(binary, env, root, baseUrl, pagePort) {
     catalogs.push(listed);
   }
   await checkCatalog([PROVIDER]);
-  assert.match(await (await fetch(page)).text(), /id="provider-list"/);
+  assert.match(readFileSync(path.join(plugin, 'page', 'index.html'), 'utf8'), /id="provider-list"/);
   runMagpie(binary, ['provider', 'on', 'work'], env, root);
   await checkCatalog([PROVIDER, 'work']);
   const totals = [];
@@ -319,7 +312,7 @@ async function run(root, transport) {
   if (bundled) cpSync(app, path.join(portable, 'magpie.app'), { recursive: true });
   else copyFileSync(MAGPIE_SOURCE, binary);
   writeFileSync(path.join(portable, '.portable'), '');
-  for (const name of ['package.json', 'index.js', 'pirten.hooks.mjs', 'pirten.middleware.js', 'pirten.provider.mjs', 'page-service.mjs']) {
+  for (const name of ['package.json', 'index.js', 'pirten.hooks.mjs', 'pirten.middleware.js', 'pirten.provider.mjs', 'provider-catalog.mjs']) {
     copyFileSync(path.join(ROOT, name), path.join(plugin, name));
   }
   cpSync(path.join(ROOT, 'page'), path.join(plugin, 'page'), { recursive: true });
@@ -441,7 +434,7 @@ async function run(root, transport) {
   let client;
   try {
     const upstreamPort = server.address().port;
-    const [gatewayPort, pagePort] = await reservePorts();
+    const gatewayPort = await reservePort();
     env.MAGPIE_ADDR = '127.0.0.1:' + gatewayPort;
     const endpoint = 'http://127.0.0.1:' + upstreamPort;
 
@@ -456,7 +449,6 @@ async function run(root, transport) {
       // A stale legacy match must never override the first provider rule.
       match: rotated ? 'http://127.0.0.1:1' : endpoint,
       modelPrefix: PROVIDER + '/',
-      pagePort,
       providerRules: [
         { match: endpoint, modelPrefix: PROVIDER + '/' },
         { match: 'work', turnLimit: 2, tokenLimitEnabled: false, tokenLimit: 1, signalTokens: 900000 },
@@ -666,7 +658,7 @@ async function run(root, transport) {
         console.log(JSON.stringify({ verified: true, rejection: name, statuses }));
       }
       scenario = 'providers';
-      await checkProviders(binary, env, root, baseUrl, pagePort);
+      await checkProviders(binary, env, root, baseUrl, plugin);
       assert.deepEqual(errors, []);
     }
   } finally {

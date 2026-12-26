@@ -177,12 +177,47 @@
     select(visible.includes(current) ? current : visible[0]);
   }
 
+  // Magpie's asset call reads only files inside this page's directory. Unlike
+  // iframe fetch, it also works behind a browser sign-in and on another device.
+  let nextRead = 0;
+  function readCatalog() {
+    const id = 'auto-compact-' + ++nextRead;
+    const url = new URL('active-providers.json', location.href);
+    url.searchParams.set('read', Date.now());
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => finish(new Error(text.unavailable)), 3000);
+      function finish(error, value) {
+        clearTimeout(timer);
+        removeEventListener('message', receive);
+        if (error) reject(error);
+        else resolve(value);
+      }
+      function receive({ source, data }) {
+        if (source !== parent || data?.magpie !== 1 || data.id !== id) return;
+        try {
+          if (data.error || !data.result?.data) throw new Error(text.unavailable);
+          const { ids, updated } = JSON.parse(new TextDecoder().decode(data.result.data));
+          if (!Number.isSafeInteger(updated) || Date.now() - updated > 90000) throw new Error(text.unavailable);
+          finish(null, ids);
+        } catch (error) { finish(error); }
+      }
+      addEventListener('message', receive);
+      parent.postMessage({ magpie: 1, id, method: 'asset', params: { url: url.href } }, '*');
+    });
+  }
+
   async function catalog() {
-    const [providers, response] = await Promise.all([
-      magpie.read('providers:list'), fetch('enabled', { cache: 'no-store', signal: AbortSignal.timeout(8000) }),
-    ]);
-    if (!response.ok) throw new Error(text.unavailable);
-    return config.activeProviders(providers, await response.json());
+    const providers = await magpie.read('providers:list');
+    // Give a freshly started host time to publish the first list.
+    const deadline = Date.now() + 6500;
+    for (let retry = 0; ; retry++) {
+      try {
+        return config.activeProviders(providers, await readCatalog());
+      } catch (error) {
+        if (ready || retry >= 12 || Date.now() >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+    }
   }
 
   function setProviders(providers) {

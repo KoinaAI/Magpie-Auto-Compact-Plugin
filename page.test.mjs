@@ -1,17 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import vm from 'node:vm';
 import { DEFAULT_ORIGIN, modelItemLimit, providerRule, ruleOptions, signalTokens, tokenLimit, turnLimit } from './pirten.middleware.js';
 import transport from './index.js';
-import { listedProviders, settingsHandler } from './page-service.mjs';
+import { listedProviders, publishCatalog } from './provider-catalog.mjs';
 
 const read = file => readFile(new URL(file, import.meta.url), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const manifest = JSON.parse(await read('package.json'));
-const [html, configSource, appSource] = await Promise.all(['settings.html', 'config.js', 'app.js'].map(file => read('page/' + file)));
+const [html, configSource, appSource] = await Promise.all(['index.html', 'config.js', 'app.js'].map(file => read('page/' + file)));
 const context = vm.createContext({ URL });
 vm.runInContext(configSource, context);
 const config = context.AutoCompactConfig;
@@ -80,11 +83,28 @@ async function openSettings(options = {}, overrides = {}) {
       },
     },
   };
-  const fetch = async path => {
-    assert.equal(path, 'enabled');
-    return { ok: !host.offline, json: async () => host.listed };
+  const location = { href: 'https://magpie.example/_magpie/plugin/test/index.html' };
+  const messages = new Set();
+  const parent = {
+    postMessage({ method, id, params }) {
+      assert.equal(method, 'asset');
+      assert.equal(new URL(params.url).pathname, '/_magpie/plugin/test/active-providers.json');
+      const payload = JSON.stringify({ ids: host.listed, updated: host.updated ?? Date.now() });
+      const result = { data: new TextEncoder().encode(payload).buffer };
+      const data = { magpie: 1, id, result, error: host.offline ? 'Unavailable' : undefined };
+      for (const receive of messages) {
+        receive({ source: {}, data: { ...data, error: 'Unrelated frame' } });
+        receive({ source: parent, data: { ...data, id: 1, error: 'Other bridge request' } });
+        receive({ source: parent, data });
+      }
+    },
   };
-  const sandbox = vm.createContext({ document, magpie, URL, fetch, AbortSignal });
+  const sandbox = vm.createContext({ document, magpie, URL, location, parent, TextDecoder,
+    setTimeout(fn, delay) { return delay === 500 ? queueMicrotask(fn) : setTimeout(fn, delay); },
+    clearTimeout,
+    addEventListener(type, receive) { if (type === 'message') messages.add(receive); },
+    removeEventListener(type, receive) { if (type === 'message') messages.delete(receive); },
+  });
   vm.runInContext(configSource, sandbox);
   vm.runInContext(appSource, sandbox);
   await tick();
@@ -446,7 +466,7 @@ test('saving preserves namespace boundaries, model families, bare prefixes and a
   }
 });
 
-test('Magpie discovers middleware and loads the service through the packaged index', async () => {
+test('Magpie discovers middleware and loads the provider catalog through the packaged index', async () => {
   assert.equal(manifest.main, undefined);
   assert.equal(manifest.exports, undefined);
   assert.equal(manifest.magpie.middleware, './pirten.middleware.js');
@@ -486,7 +506,7 @@ test('manifest, page and gateway agree on defaults, boundaries and legacy thresh
   }
 });
 
-test('the bootstrap opens the service through Magpie web or its desktop loopback port', async () => {
+test('the sandboxed settings page uses the built-in bridge in Magpie Web and desktop', async () => {
   const { magpie } = manifest;
   assert.equal(magpie.name, 'Magpie 自动压缩插件');
   assert.equal(magpie.page.title, 'Auto Compact');
@@ -495,57 +515,21 @@ test('the bootstrap opens the service through Magpie web or its desktop loopback
   assert.equal(magpie.page.file, 'page/index.html');
   assert.deepEqual(magpie.permissions, ['providers:list']);
   assert.match(await read(magpie.page.file), /_magpie\/bridge\.js/);
-  const source = await read('page/boot.js');
-  for (const [service, options, expected] of [
-    ['https://gateway.example/service/', {}, 'https://gateway.example/service/'],
-    ['', { pagePort: 35143 }, 'http://127.0.0.1:35143/'],
-    ['', {}, 'http://127.0.0.1:' + magpie.page.service.port + '/'],
-    ['', { pagePort: 65536 }, undefined],
-  ]) {
-    const retry = new PageElement();
-    let location;
-    vm.runInNewContext(source, {
-      magpie: { ready: Promise.resolve({ lang: 'zh' }), service, options: { get: () => options } },
-      document: { getElementById: id => id === 'retry' ? retry : new PageElement() },
-      location: { replace: url => { location = url; } }, setTimeout() {}, clearTimeout() {},
-    });
-    await tick();
-    assert.equal(location, expected);
-    assert.equal(retry.hidden, !!expected);
-  }
+  assert.equal(magpie.page.service, undefined);
+  assert.match(html, /id="provider-list"/);
+  assert.doesNotMatch(appSource, /location\.replace|fetch\(/);
 });
 
-test('service bridge accepts only parent replies and forwards options, visibility, theme and declared reads', async () => {
-  const sent = [];
-  let receive;
-  const parent = { postMessage: msg => sent.push(structuredClone(msg)) };
-  const documentElement = { style: { setProperty() {} } };
-  const frame = vm.createContext({ document: { documentElement }, parent, setTimeout, clearTimeout,
-    addEventListener: (name, listener) => { if (name === 'message') receive = listener; },
-  });
-  vm.runInContext(await read('page/bridge.js'), frame);
-  const reply = (data, source = parent) => receive({ source, data: { magpie: 1, ...data } });
-  assert.equal(sent[0].method, 'hello');
-  reply({ id: sent[0].id, result: { lang: 'other' } }, {});
-  reply({ id: sent[0].id, result: { lang: 'zh' } });
-  assert.equal((await frame.magpie.ready).lang, 'zh');
-  let visible;
-  frame.magpie.onVisibility(value => { visible = value; });
-  reply({ event: 'visibility', data: { visible: true } });
-  assert.equal(visible, true);
-  reply({ event: 'theme', data: { lang: 'en' } });
-  assert.equal(documentElement.lang, 'en');
-  const providers = frame.magpie.read('providers:list');
-  const save = frame.magpie.options.set({ providerRules: [] });
-  assert.deepEqual(sent[1].params, { name: 'providers:list' });
-  assert.deepEqual(sent[2].params, { options: { providerRules: [] } });
-  reply({ id: sent[2].id, error: 'write failed' });
-  reply({ id: sent[1].id, result: [{ id: 'work' }] });
-  await assert.rejects(save, /write failed/);
-  assert.deepEqual(await providers, [{ id: 'work' }]);
+test('stale catalogs stay hidden and refresh through the parent asset bridge', async () => {
+  const { controls, host, ids, refresh } = await openSettings({}, { updated: Date.now() - 120000 });
+  assert.deepEqual(ids(), []);
+  assert.equal(controls.save.disabled, true);
+  host.updated = Date.now();
+  await refresh();
+  assert.deepEqual(ids(), ['pirten', 'work']);
 });
 
-test('page service only serves local assets and provider IDs from the local gateway catalog', async t => {
+test('the catalog publishes only active IDs and keeps the last valid file on a gateway failure', async t => {
   let catalog = { data: [{ id: 'work/vendor/model' }, { id: 'work/gpt' }, { id: 'plain', owned_by: 'office' }, null, {}] };
   const server = createServer((request, response) => {
     assert.equal(request.url, '/v1/models');
@@ -555,23 +539,19 @@ test('page service only serves local assets and provider IDs from the local gate
   await once(server, 'listening');
   t.after(() => server.close());
   const address = '127.0.0.1:' + server.address().port;
-  const handle = settingsHandler(34861, address);
-  const get = (path, { method = 'GET', host = '127.0.0.1:34861', origin = 'null' } = {}) =>
-    handle(new Request('http://127.0.0.1:34861/' + path, { method, headers: { host, origin } }));
-  const catalogResponse = await get('enabled');
-  assert.deepEqual(await catalogResponse.json(), ['work', 'office']);
-  assert.equal(catalogResponse.headers.get('access-control-allow-origin'), 'null');
-  assert.equal((await get('enabled', { origin: 'https://example.org' })).status, 403);
-  assert.equal((await get('', { host: 'example.org' })).status, 403);
-  assert.equal((await get('enabled', { method: 'POST' })).status, 405);
-  for (const path of ['', 'app.js', 'style.css', 'bridge.js', 'config.js']) {
-    const response = await get(path);
-    assert.equal(response.status, 200);
-    assert.match(response.headers.get('content-security-policy'), /frame-ancestors .*wails:/);
-    assert.equal(await response.text(), await read('page/' + (path || 'settings.html')));
-  }
-  for (const path of ['package.json', 'pirten.hooks.mjs', 'other']) assert.equal((await get(path)).status, 404);
+  const directory = await mkdtemp(path.join(tmpdir(), 'magpie-catalog-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const destination = pathToFileURL(path.join(directory, 'active-providers.json'));
+  await publishCatalog(address, destination);
+  const saved = JSON.parse(await readFile(destination, 'utf8'));
+  assert.ok(Number.isSafeInteger(saved.updated));
+  assert.deepEqual(saved, { ids: ['work', 'office'], updated: saved.updated });
   await assert.rejects(listedProviders('example.org:3000'), /local Magpie/);
   catalog = { invalid: [] };
-  assert.equal((await get('enabled')).status, 503);
+  await assert.rejects(publishCatalog(address, destination), /Invalid model catalog/);
+  assert.deepEqual(JSON.parse(await readFile(destination, 'utf8')), saved);
+  catalog = { data: [] };
+  await publishCatalog(address, destination);
+  assert.deepEqual(JSON.parse(await readFile(destination, 'utf8')).ids, []);
+  assert.deepEqual(await readdir(directory), ['active-providers.json']);
 });

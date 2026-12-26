@@ -4,12 +4,163 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Magpie 自动压缩插件</title>
-  <style>body { padding: 24px; font: 13px/1.5 var(--magpie-font, system-ui); color: var(--magpie-muted, GrayText); }</style>
+  <link rel="stylesheet" href="style.css">
+  <script src="_magpie/bridge.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js" defer></script>
 </head>
 <body>
-  <p id="message" role="status">正在读取 Magpie 供应商…</p>
-  <button id="retry" hidden>重试</button>
-  <script src="_magpie/bridge.js"></script>
-  <script src="boot.js"></script>
+  <main class="settings">
+    <header class="page-head">
+      <div>
+        <h1 id="title" data-copy="title">Magpie 自动压缩插件</h1>
+        <p data-copy="intro">为每个供应商单独设置压缩条件。切换供应商后，可以一起保存修改。</p>
+      </div>
+      <span class="state-pill" id="state-pill" aria-live="polite"></span>
+    </header>
+
+    <section class="card providers" aria-labelledby="providers-title">
+      <div class="section-head">
+        <h2 id="providers-title" data-copy="providersTitle">已启用的供应商</h2>
+        <button class="quiet-button" id="refresh" data-copy="refresh">刷新列表</button>
+      </div>
+      <div class="provider-list" id="provider-list" role="group" aria-labelledby="providers-title"></div>
+      <p class="empty" id="empty" role="status">正在读取供应商…</p>
+    </section>
+
+    <div id="editor" hidden>
+      <section class="card" aria-labelledby="rule-title">
+        <div class="section-head rule-heading">
+          <div>
+            <h2 id="rule-title"></h2>
+            <p id="rule-description"></p>
+          </div>
+          <label class="switch">
+            <span class="sr-only" data-copy="enable">启用该供应商的压缩规则</span>
+            <input id="enabled" type="checkbox">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+        <div id="rule-fields" hidden>
+          <div class="field-grid limits">
+            <div class="limit">
+              <div class="limit-heading">
+                <label for="turn-enabled" data-copy="turnTitle">轮数限制</label>
+                <label class="switch">
+                  <input id="turn-enabled" type="checkbox">
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+              <label class="field" for="turn-limit">
+                <span class="sr-only" data-copy="turnLimit">模型请求次数</span>
+                <input id="turn-limit" type="number" min="1" step="1" inputmode="numeric">
+                <small data-copy="turnHelp">每次请求模型计一轮，包括工具返回后的请求。</small>
+              </label>
+            </div>
+            <div class="limit">
+              <div class="limit-heading">
+                <label for="token-enabled" data-copy="tokenTitle">上下文限制</label>
+                <label class="switch">
+                  <input id="token-enabled" type="checkbox">
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+              <label class="field" for="token-limit">
+                <span class="sr-only" data-copy="tokenLimit">输入 token 数</span>
+                <input id="token-limit" type="number" min="1" step="1" inputmode="numeric">
+                <small data-copy="tokenHelp">单次输入的 token 数，包含历史、指令和工具输出。</small>
+              </label>
+            </div>
+          </div>
+          <p class="inline-note" id="no-trigger" data-copy="noTrigger" hidden>当前没有启用压缩条件。</p>
+          <div class="toggle-row">
+            <div>
+              <label for="auto-compact" data-copy="compactTitle">Codex 原生压缩</label>
+              <p data-copy="compactHelp">满足任一条件后，通过成功回复通知 Codex 生成摘要。</p>
+            </div>
+            <label class="switch">
+              <input id="auto-compact" type="checkbox"><span class="switch-track" aria-hidden="true"></span>
+            </label>
+          </div>
+          <div class="toggle-row">
+            <div>
+              <label for="fallback-trim" data-copy="fallbackTrim">本地历史裁剪</label>
+              <p data-copy="fallbackHelp">请求太大、无法触发原生压缩或摘要失败后重试时，允许缩短历史和工具输出。</p>
+            </div>
+            <label class="switch">
+              <input id="fallback-trim" type="checkbox"><span class="switch-track" aria-hidden="true"></span>
+            </label>
+          </div>
+          <details class="advanced">
+            <summary>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+              <span data-copy="advanced">更多规则</span>
+            </summary>
+            <div class="toggle-row">
+              <div><label for="history-recovery" data-copy="recovery">从已有历史补算轮数</label></div>
+              <label class="switch">
+                <input id="history-recovery" type="checkbox"><span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+            <div class="toggle-row">
+              <div>
+                <label for="rotate-ids" data-copy="rotate">按上下文窗口轮换 ID</label>
+                <p data-copy="rotateHelp">可能减少提示缓存命中。普通供应商只轮换请求体里的 ID。</p>
+              </div>
+              <label class="switch">
+                <input id="rotate-ids" type="checkbox"><span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+            <div class="field-grid">
+              <label class="field" for="item-limit">
+                <span data-copy="items">模型输出项限制</span>
+                <input id="item-limit" type="number" min="0" max="100000" step="1" inputmode="numeric">
+                <small data-copy="itemsHelp">0 表示关闭。并行工具和推理项会分别计数。</small>
+              </label>
+              <label class="field" for="signal-tokens">
+                <span data-copy="signal">压缩信号 total_tokens</span>
+                <input id="signal-tokens" type="number" min="1" step="1" inputmode="numeric">
+                <small data-copy="signalHelp">需高于 Codex 自动压缩阈值。显示的总用量会包含此值。</small>
+              </label>
+            </div>
+          </details>
+        </div>
+      </section>
+      <details class="advanced shared card" id="shared">
+        <summary>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+          <span data-copy="shared">插件设置</span>
+        </summary>
+        <div class="shared-fields">
+          <label class="field" for="state-directory">
+            <span data-copy="stateDirectory">状态目录</span>
+            <input id="state-directory" type="text" spellcheck="false">
+            <small data-copy="stateHelp">按供应商记录请求轮数、输入量和压缩状态。留空时使用 Magpie 的默认配置目录。</small>
+          </label>
+          <section id="transport-settings" aria-labelledby="transport-title">
+            <h3 id="transport-title" data-copy="transportTitle">专用入口（可选）</h3>
+            <p data-copy="transportIntro">只用自动压缩时，下面两项留空即可。需要同步轮换请求头和请求体中的会话 ID 时再填写。</p>
+            <label class="field" for="transport-url">
+              <span data-copy="transportURL">上游 API 地址</span>
+              <input id="transport-url" type="text" spellcheck="false" placeholder="https://api.example.com/v1">
+              <small data-copy="transportURLHelp">使用 HTTPS 地址。本机回环地址也支持 HTTP。</small>
+            </label>
+            <label class="field" for="transport-models">
+              <span data-copy="transportModels">模型 ID（每行一个）</span>
+              <textarea id="transport-models" rows="2" spellcheck="false" placeholder="gpt-5.4" aria-describedby="transport-help"></textarea>
+            </label>
+            <p id="transport-help" data-copy="transportHelp">保存后，在「供应商」中登录 Magpie Auto Compact。回到这里刷新列表，为该入口启用规则并打开「按上下文窗口轮换 ID」。</p>
+          </section>
+        </div>
+      </details>
+      <footer class="actions">
+        <p class="status" id="status" role="status"></p>
+        <div class="action-buttons">
+          <button class="quiet-button" id="reset" data-copy="reset">重置当前规则</button>
+          <button class="primary-button" id="save" data-copy="save">保存设置</button>
+        </div>
+      </footer>
+    </div>
+  </main>
 </body>
 </html>
