@@ -21,12 +21,12 @@
     signal: 'Compaction signal (total_tokens)', signalHelp: 'Set above the Codex threshold. The displayed total includes this signal.',
     shared: 'Plugin settings', stateDirectory: 'State directory', stateHelp: 'Shared by all providers. Leave empty for the Magpie config directory.',
     transportURL: 'Dedicated API base URL', transportModels: 'Dedicated models',
-    transportHelp: 'Optional for rotating header and body IDs together. Use HTTPS or loopback HTTP. Enter one model ID per line, save, then sign in to pirten-compact.',
+    transportHelp: 'To rotate header and body IDs together, use HTTPS or loopback HTTP and enter one model ID per line. Save, then sign in to Magpie Auto Compact under Providers.',
     noTrigger: 'No compaction trigger is enabled.', reset: 'Reset this rule', save: 'Save settings',
   };
   const messages = {
     zh: {
-      loading: '正在读取供应商…', empty: '暂时没有可选的供应商。请在 Magpie 启用供应商并开放模型，然后刷新列表。',
+      loading: '正在读取供应商…', dedicated: '专用入口', empty: '暂时没有可选的供应商。请在 Magpie 启用供应商并开放模型，然后刷新列表。',
       unavailable: '读取供应商失败。请检查 Magpie 网关后刷新列表。', off: '未启用规则', on: '已启用规则',
       hiddenDraft: '有供应商已停用，已保留该供应商上次保存的规则。',
       unsaved: '有未保存的修改', saved: '设置已保存', saving: '正在保存…', saveFailed: '保存失败',
@@ -36,7 +36,7 @@
       conflict: '设置已在其他地方更改，请重新打开页面后再编辑。',
     },
     en: {
-      loading: 'Loading providers…', empty: 'No providers available. Enable a provider and expose its models in Magpie, then refresh.',
+      loading: 'Loading providers…', dedicated: 'Dedicated provider', empty: 'No providers available. Enable a provider and expose its models in Magpie, then refresh.',
       unavailable: 'Could not load providers. Check the Magpie gateway and refresh.', off: 'Rule off', on: 'Rule on',
       hiddenDraft: 'A provider is no longer active. Its last saved rule was kept.',
       unsaved: 'Unsaved changes', saved: 'Settings saved', saving: 'Saving…', saveFailed: 'Save failed',
@@ -107,9 +107,11 @@
 
   function showRuleState(row, enabled) {
     const state = enabled ? text.on : text.off;
+    const source = row.dedicated ? text.dedicated : row.id;
     row.button.classList.toggle('on', enabled);
     row.button.setAttribute('aria-description', state);
-    row.button.title = [row.title, row.id === row.title ? '' : row.id, state].filter(Boolean).join(' · ');
+    row.button.title = [row.title, source === row.title ? '' : source, state].filter(Boolean).join(' · ');
+    if (row === current) byId('rule-description').textContent = source + ' · ' + state;
   }
 
   function updateControls() {
@@ -131,7 +133,6 @@
     if (current) {
       current.button.setAttribute('aria-pressed', 'true');
       showRuleState(current, enabled);
-      byId('rule-description').textContent = current.id + ' · ' + (enabled ? text.on : text.off);
     } else {
       byId('empty').textContent = ready ? text.empty : busy ? text.loading : text.unavailable;
     }
@@ -182,6 +183,7 @@
 
   function setProviders(providers) {
     visible = [];
+    const transportId = config.transportId(options);
     for (const provider of providers) {
       const id = provider.id;
       const matches = records.filter(row => row.id === id);
@@ -190,10 +192,12 @@
         records.push(row);
         matches.push(row);
       }
-      const name = provider.name?.trim() || id;
+      const dedicated = options.transportModels?.length > 0 && (id === transportId || id === transportId + '-plugin');
+      const name = dedicated ? 'Magpie Auto Compact' : provider.name?.trim() || id;
       for (const row of matches) {
         row.icon = provider.icon;
-        row.title = matches.length > 1 ? name + ' · ' + (row.entry.modelPrefix || id + '/') : name;
+        row.dedicated = dedicated;
+        row.title = matches.length > 1 && !dedicated ? name + ' · ' + (row.entry.modelPrefix || id + '/') : name;
         visible.push(row);
       }
     }
@@ -275,6 +279,7 @@
         ['__proto__', 'constructor', 'prototype'].includes(name))) throw new Error(text.badModel);
     const url = byId('transport-url').value.trim();
     if (names.length && !config.transportURL(url)) throw new Error(text.badURL);
+    if (names.length || options.transportModels?.length) result.transportProvider = config.transportId(options);
     result.transportModels = names;
     const legacy = options.transportBaseURL == null && config.modelNames(options.transportModels).length > 0;
     if (!legacy || url !== options.providerRules[0]?.match) result.transportBaseURL = url;

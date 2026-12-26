@@ -1,9 +1,9 @@
 // Optional OpenCode-compatible provider entry, loaded by Magpie's Bun host.
 // A normal onProvider callback has no access to the outgoing HTTP headers.
-import { ruleOptions, transportEndpoint, transportModel, transportRule } from './pirten.middleware.js';
+import { ruleOptions, transportEndpoint, transportId, transportModel, transportRule } from './pirten.middleware.js';
 import { startSettings } from './page-service.mjs';
 
-const ID = 'pirten-compact';
+const NAME = 'Magpie Auto Compact';
 
 function apiBase(options) {
   const endpoint = transportEndpoint(options);
@@ -45,6 +45,7 @@ export default async function autoCompact(input, options = {}) {
   if (input?.magpie && globalThis.Bun && process.env.MAGPIE_ADDR) startSettings(options);
   const names = options?.transportModels;
   if (!Array.isArray(names) || !names.length) return {};
+  const id = transportId(options);
   const baseURL = apiBase(options);
   const rotate = ruleOptions(options, transportRule(options))?.rotateIds === true;
   const models = Object.fromEntries(names.map(value => {
@@ -54,12 +55,12 @@ export default async function autoCompact(input, options = {}) {
   }));
   return {
     config(config) {
-      config.provider[ID] = {
-        name: 'Magpie Auto Compact', npm: '@ai-sdk/openai', api: baseURL, models,
+      config.provider[id] = {
+        name: NAME, npm: '@ai-sdk/openai', api: baseURL, models,
       };
     },
     auth: {
-      provider: ID,
+      provider: id,
       methods: [{
         type: 'api', label: 'API key for ' + baseURL,
         async authorize() { return { type: 'success', metadata: { baseURL } }; },
@@ -67,7 +68,7 @@ export default async function autoCompact(input, options = {}) {
       async loader(getAuth) {
         const auth = await getAuth();
         if (!auth?.key || auth.metadata?.baseURL !== baseURL) {
-          throw new Error('Sign in to pirten-compact again for the configured API base');
+          throw new Error('Sign in to ' + NAME + ' again for the configured API base');
         }
         return {
           baseURL,

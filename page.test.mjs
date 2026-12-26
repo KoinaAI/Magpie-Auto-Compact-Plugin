@@ -379,8 +379,52 @@ test('dedicated settings accept the same endpoints and model IDs as login withou
     assert.deepEqual(host.options.transportModels, ['gpt', 'vendor/gpt']);
     assert.deepEqual(host.options.providerRules, [{ match: 'work' }]);
     const plugin = await transport({}, host.options);
-    assert.equal(plugin.auth.provider, 'pirten-compact');
+    assert.equal(plugin.auth.provider, 'magpie-auto-compact');
+    const config = { provider: {} };
+    plugin.config(config);
+    assert.equal(config.provider[plugin.auth.provider].name, 'Magpie Auto Compact');
   }
+});
+
+test('dedicated connections keep their login and model prefix while the page uses the current brand', async () => {
+  for (const id of ['magpie-auto-compact', 'magpie-auto-compact-plugin', 'pirten-compact', 'pirten-compact-plugin']) {
+    const login = id.replace(/-plugin$/, '');
+    const options = {
+      providerRules: [{ match: id, turnLimit: 12 }], transportModels: ['model'], transportBaseURL: 'https://example.org/v1',
+    };
+    assert.equal((await transport({}, options)).auth.provider, login);
+    const { controls, host, label, input, save } = await openSettings(options, {
+      providers: [{ id }], listed: [id],
+    });
+    assert.equal(controls['rule-title'].textContent, 'Magpie Auto Compact');
+    assert.equal(controls['rule-description'].textContent, '专用入口 · 已启用规则');
+    assert.doesNotMatch(controls['provider-list'].children[0].title, /pirten/i);
+    assert.match(label('transportHelp'), /Magpie Auto Compact/);
+    host.theme({ lang: 'en' });
+    assert.match(label('transportHelp'), /Magpie Auto Compact/);
+    assert.equal(controls['rule-description'].textContent, 'Dedicated provider · Rule on');
+    input('turn-limit', 20);
+    input('transport-models', 'model\nvendor/new');
+    await save();
+    const plugin = await transport({}, host.options);
+    assert.equal(plugin.auth.provider, login);
+    const rule = providerRule(id + '/vendor/new', host.options);
+    assert.equal(rule.entry.turnLimit, 20);
+    assert.equal(rule.transport, true);
+    assert.equal(providerRule(id + '/missing', host.options), undefined);
+  }
+});
+
+test('temporarily clearing the model list preserves a previous login even before a rule is created', async () => {
+  const { host, input, save } = await openSettings({
+    providerRules: [], transportModels: ['gpt'], transportBaseURL: 'https://example.org/v1',
+  });
+  input('transport-models', '');
+  await save();
+  assert.deepEqual(await transport({}, host.options), {});
+  input('transport-models', 'gpt');
+  await save();
+  assert.equal((await transport({}, host.options)).auth.provider, 'pirten-compact');
 });
 
 test('saving preserves namespace boundaries, model families, bare prefixes and an invalid first slot', async () => {

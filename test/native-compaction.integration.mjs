@@ -302,7 +302,8 @@ async function checkProviders(binary, env, root, baseUrl, pagePort) {
   console.log(JSON.stringify({ verified: true, catalogs, totals }));
 }
 
-async function run(root, rotated) {
+async function run(root, transport) {
+  const rotated = Boolean(transport);
   const target = rotated ? TOOL_REQUESTS : TURN_LIMIT + 2;
   let ordinary = 0;
   let scenario = 'turns';
@@ -451,7 +452,7 @@ async function run(root, rotated) {
     const installed = JSON.parse(runMagpie(binary, ['plugin', 'list', '--json'], env, root));
     assert.deepEqual(installed.middleware[plugin].hooks.slice().sort(), ['onEvent', 'onProvider', 'onRequest', 'onResponse']);
     assert.equal(installed.middleware[plugin].failures, 0);
-    runMagpie(binary, ['plugin', 'options', plugin, JSON.stringify({
+    const options = {
       // A stale legacy match must never override the first provider rule.
       match: rotated ? 'http://127.0.0.1:1' : endpoint,
       modelPrefix: PROVIDER + '/',
@@ -464,12 +465,18 @@ async function run(root, rotated) {
       turnLimit: TURN_LIMIT,
       modelItemLimit: 0,
       tokenLimit: 180000,
-      rotateIds: rotated,
+      rotateIds: transport === 'pirten-compact',
       fallbackTrim: true,
       transportModels: rotated ? [MODEL] : [],
       stateDirectory: state,
-    })], env, root);
-    if (rotated) runMagpie(binary, ['plugin', 'login', 'pirten-compact', 'api'], env, root, 'local-integration-fixture\n');
+    };
+    if (transport === 'magpie-auto-compact') {
+      options.transportProvider = transport;
+      options.transportBaseURL = endpoint;
+      options.providerRules.push({ match: transport, rotateIds: true });
+    }
+    runMagpie(binary, ['plugin', 'options', plugin, JSON.stringify(options)], env, root);
+    if (rotated) runMagpie(binary, ['plugin', 'login', transport, 'api'], env, root, 'local-integration-fixture\n');
     else {
       for (const [id, model, key] of [[PROVIDER, MODEL, 'local-integration-fixture'], ['work', 'work-model', 'local-work-fixture']]) {
         runMagpie(binary, ['provider', 'add', id, 'id=' + id, 'responses=' + endpoint + '/v1',
@@ -498,7 +505,7 @@ async function run(root, rotated) {
 
     const cleanClientHome = path.join(root, 'client');
     mkdirSync(cleanClientHome);
-    client = new AppServerClient(CODEX_SOURCE, { ...env, CODEX_HOME: cleanClientHome }, baseUrl, rotated ? 'pirten-compact' : PROVIDER);
+    client = new AppServerClient(CODEX_SOURCE, { ...env, CODEX_HOME: cleanClientHome }, baseUrl, transport || PROVIDER);
     await client.start();
     const turnEvents = [];
     for (let number = 1; number <= (rotated ? 1 : target); number++) {
@@ -578,7 +585,7 @@ async function run(root, rotated) {
     assert.equal(contexts.size, expected.length + 1);
     assert.equal(sessions.size, rotated ? expected.length + 1 : 1);
     console.log(JSON.stringify({
-      verified: true, rotation: rotated, requests: requests.length, toolCalls: client.toolCalls, compactions,
+      verified: true, transport, rotation: rotated, requests: requests.length, toolCalls: client.toolCalls, compactions,
       counters, calibratedInputTokens: counterRows.map(row => row.inputTokens),
       sessions: sessions.size, contexts: contexts.size, idHeaders: requests[0].idHeaders,
       inputItems: compactions.map(n => [requests[n - 2].inputItems, requests[n].inputItems]),
@@ -671,9 +678,9 @@ async function run(root, rotated) {
 }
 
 async function main() {
-  for (const rotated of [false, true]) {
+  for (const transport of [undefined, 'pirten-compact', 'magpie-auto-compact']) {
     const root = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'magpie-pirten-native-'));
-    try { await run(root, rotated); }
+    try { await run(root, transport); }
     finally { rmSync(root, { recursive: true, force: true }); }
   }
 }

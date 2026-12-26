@@ -20,6 +20,16 @@
     return [...new Set(names.map(name => typeof name === 'string' ? name.trim() : '').filter(Boolean))];
   }
 
+  function transportId(options) {
+    if (['magpie-auto-compact', 'pirten-compact'].includes(options.transportProvider)) return options.transportProvider;
+    // A saved rule can outlive a temporarily cleared model list.
+    for (const rule of options.providerRules) {
+      if (rule?.match === 'magpie-auto-compact' || rule?.match === 'magpie-auto-compact-plugin') return 'magpie-auto-compact';
+      if (rule?.match === 'pirten-compact' || rule?.match === 'pirten-compact-plugin') return 'pirten-compact';
+    }
+    return modelNames(options.transportModels).length ? 'pirten-compact' : 'magpie-auto-compact';
+  }
+
   function transportURL(value) {
     if (!/^(https?):\/\/(\[[\da-f:]+\]|[a-z\d.-]+)(?::(\d{1,5}))?(?:\/[^?#\\\s]*)?$/i.test(value)) return false;
     try {
@@ -86,5 +96,5 @@
       provider.enabled !== false && provider.off !== true && provider.on !== false && ids.delete(provider.id));
   }
 
-  root.AutoCompactConfig = Object.freeze({ defaults, modelNames, transportURL, normalize, providerId, policy, activeProviders });
+  root.AutoCompactConfig = Object.freeze({ defaults, modelNames, transportId, transportURL, normalize, providerId, policy, activeProviders });
 })(globalThis);

@@ -24,8 +24,27 @@ function origin(value) {
   return scheme + '://' + host + (port && Number(port) !== standardPort ? ':' + Number(port) : '');
 }
 
+const TRANSPORT_ID = 'magpie-auto-compact';
+const LEGACY_TRANSPORT_ID = 'pirten-compact';
+
+// Magpie ties an existing login and the model namespace to the original ID.
+// The settings page stamps new connections when models are first added.
+export function transportId(options) {
+  if (options.transportProvider === TRANSPORT_ID || options.transportProvider === LEGACY_TRANSPORT_ID) {
+    return options.transportProvider;
+  }
+  const dedicated = providerRules(options).find(rule =>
+    transportAlias(rule?.match, TRANSPORT_ID) || transportAlias(rule?.match, LEGACY_TRANSPORT_ID));
+  return transportAlias(dedicated?.match, TRANSPORT_ID) ? TRANSPORT_ID : LEGACY_TRANSPORT_ID;
+}
+
+function transportAlias(id, base) {
+  return id === base || id === base + '-plugin';
+}
+
 function isTransport(provider) {
-  return provider?.account === 'plugin' && ['pirten-compact', 'pirten-compact-plugin'].includes(provider.id);
+  return provider?.account === 'plugin' &&
+    (transportAlias(provider.id, TRANSPORT_ID) || transportAlias(provider.id, LEGACY_TRANSPORT_ID));
 }
 
 function ruleMatches(provider, match) {
@@ -67,8 +86,9 @@ export function providerRule(model, options = {}) {
   if (typeof model !== 'string' || !model) return;
   const rules = providerRules(options);
   if (Array.isArray(options.transportModels) && options.transportModels.length) {
-    const prefix = ['pirten-compact/', 'pirten-compact-plugin/'].find(value => model.startsWith(value));
-    if (prefix) {
+    const slash = model.indexOf('/');
+    if (slash > 0 && transportAlias(model.slice(0, slash), transportId(options))) {
+      const prefix = model.slice(0, slash + 1);
       const endpoint = transportEndpoint(options);
       const name = model.slice(prefix.length);
       if (!endpoint || !options.transportModels.some(value => transportModel(value) === name)) return;
@@ -99,7 +119,8 @@ export function providerRule(model, options = {}) {
 
 export function transportRule(options) {
   const rules = providerRules(options);
-  const dedicated = rules.find(rule => rule?.match === 'pirten-compact' || rule?.match === 'pirten-compact-plugin');
+  const id = transportId(options);
+  const dedicated = rules.find(rule => transportAlias(rule?.match, id));
   return dedicated ?? (options.transportBaseURL == null ? rules[0] : undefined);
 }
 
@@ -120,7 +141,8 @@ export function ruleOptions(options, entry) {
 
 export function ruleAccepts(provider, rule) {
   if (rule.transport) {
-    return isTransport(provider) && (!provider.origin || origin(provider.origin) === rule.match);
+    return isTransport(provider) && provider.id + '/' === rule.prefix &&
+      (!provider.origin || origin(provider.origin) === rule.match);
   }
   return !isTransport(provider) && ruleMatches(provider, rule.match);
 }
