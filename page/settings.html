@@ -123,35 +123,35 @@
           </details>
         </div>
       </section>
-    </div>
-    <details class="advanced shared" id="shared" hidden>
-      <summary data-copy="shared">插件设置</summary>
-      <div class="card">
-        <label class="field" for="state-directory">
-          <span data-copy="stateDirectory">状态目录</span>
-          <input id="state-directory" type="text" spellcheck="false">
-          <small data-copy="stateHelp">所有供应商共用，留空时使用 Magpie 用户配置目录。</small>
-        </label>
-        <div id="transport-settings">
-          <label class="field" for="transport-url">
-            <span data-copy="transportURL">专用入口的 API 地址</span>
-            <input id="transport-url" type="text" spellcheck="false" placeholder="https://api.example.com/v1">
+      <details class="advanced shared" id="shared">
+        <summary data-copy="shared">插件设置</summary>
+        <div class="card">
+          <label class="field" for="state-directory">
+            <span data-copy="stateDirectory">状态目录</span>
+            <input id="state-directory" type="text" spellcheck="false">
+            <small data-copy="stateHelp">所有供应商共用，留空时使用 Magpie 用户配置目录。</small>
           </label>
-          <label class="field" for="transport-models">
-            <span data-copy="transportModels">专用入口的模型</span>
-            <textarea id="transport-models" rows="2" spellcheck="false" placeholder="gpt-5.4"></textarea>
-            <small data-copy="transportHelp">同步轮换请求头和请求体的 ID 时才需要填写。使用 HTTPS 或本机回环 HTTP 地址，每行一个模型 ID，保存后登录 pirten-compact。</small>
-          </label>
+          <div id="transport-settings">
+            <label class="field" for="transport-url">
+              <span data-copy="transportURL">专用入口的 API 地址</span>
+              <input id="transport-url" type="text" spellcheck="false" placeholder="https://api.example.com/v1">
+            </label>
+            <label class="field" for="transport-models">
+              <span data-copy="transportModels">专用入口的模型</span>
+              <textarea id="transport-models" rows="2" spellcheck="false" placeholder="gpt-5.4"></textarea>
+              <small data-copy="transportHelp">同步轮换请求头和请求体的 ID 时才需要填写。使用 HTTPS 或本机回环 HTTP 地址，每行一个模型 ID，保存后登录 pirten-compact。</small>
+            </label>
+          </div>
         </div>
-      </div>
-    </details>
-    <footer class="actions">
-      <p class="status" id="status" role="status"></p>
-      <div class="action-buttons">
-        <button class="quiet-button" id="reset" data-copy="reset">重置当前规则</button>
-        <button class="primary-button" id="save" data-copy="save">保存设置</button>
-      </div>
-    </footer>
+      </details>
+      <footer class="actions">
+        <p class="status" id="status" role="status"></p>
+        <div class="action-buttons">
+          <button class="quiet-button" id="reset" data-copy="reset">重置当前规则</button>
+          <button class="primary-button" id="save" data-copy="save">保存设置</button>
+        </div>
+      </footer>
+    </div>
   </main>
 </body>
 </html>

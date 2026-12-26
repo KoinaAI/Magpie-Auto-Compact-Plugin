@@ -192,6 +192,7 @@ test('refresh recovers from unavailable or invalid catalogs, preserving drafts u
   assert.equal(controls.save.disabled, true);
   assert.equal(controls.editor.hidden, true);
   assert.match(controls.status.textContent, /失败/);
+  assert.match(controls.empty.textContent, /失败/);
   host.offline = false;
   host.listed = {};
   await refresh();

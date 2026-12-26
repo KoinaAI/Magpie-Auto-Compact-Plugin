@@ -95,6 +95,8 @@
       current.button.setAttribute('aria-pressed', 'true');
       current.button.classList.toggle('on', enabled);
       byId('rule-description').textContent = current.id + ' · ' + (enabled ? text.on : text.off);
+    } else {
+      byId('empty').textContent = ready ? text.empty : busy ? text.loading : text.unavailable;
     }
   }
 
@@ -114,8 +116,7 @@
     const list = byId('provider-list');
     list.replaceChildren();
     byId('empty').hidden = ready && visible.length > 0;
-    byId('empty').textContent = ready ? text.empty : busy ? text.loading : text.unavailable;
-    byId('shared').hidden = byId('editor').hidden = !ready || !visible.length;
+    byId('editor').hidden = !ready || !visible.length;
     for (const row of visible) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -124,7 +125,10 @@
       button.dataset.provider = row.id;
       button.setAttribute('aria-pressed', 'false');
       button.title = row.title + ' · ' + row.id;
-      button.textContent = row.title;
+      const name = document.createElement('span');
+      name.className = 'provider-name';
+      name.textContent = row.title;
+      button.append(name);
       button.addEventListener('click', () => select(row));
       row.button = button;
       list.append(button);
