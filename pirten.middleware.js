@@ -99,20 +99,23 @@ export function providerRule(model, options = {}) {
 
 export function transportRule(options) {
   const rules = providerRules(options);
-  if (options.transportBaseURL == null) return rules[0];
-  return rules.find(rule => rule?.match === 'pirten-compact' || rule?.match === 'pirten-compact-plugin');
+  const dedicated = rules.find(rule => rule?.match === 'pirten-compact' || rule?.match === 'pirten-compact-plugin');
+  return dedicated ?? (options.transportBaseURL == null ? rules[0] : undefined);
 }
 
 // Keep policy out of the request marker and the durable counter key. A
 // threshold edit must not start a new window or change its rotation IDs.
 export function ruleOptions(options, entry) {
   if (!entry || entry.enabled === false) return;
-  return {
-    ...options,
-    ...entry,
-    turnLimit: entry.turnLimit ?? entry.turnThreshold ?? options.turnLimit ?? options.turnThreshold,
-    tokenLimit: entry.tokenLimit ?? entry.tokenThreshold ?? options.tokenLimit ?? options.tokenThreshold,
-  };
+  const selected = { ...options };
+  // State storage and the login endpoint are shared across all providers.
+  for (const key of ['turnLimitEnabled', 'tokenLimitEnabled', 'modelItemLimit', 'autoCompact',
+    'fallbackTrim', 'rotateIds', 'historyRecovery', 'signalTokens']) {
+    if (Object.hasOwn(entry, key)) selected[key] = entry[key];
+  }
+  selected.turnLimit = entry.turnLimit ?? entry.turnThreshold ?? options.turnLimit ?? options.turnThreshold;
+  selected.tokenLimit = entry.tokenLimit ?? entry.tokenThreshold ?? options.tokenLimit ?? options.tokenThreshold;
+  return selected;
 }
 
 export function ruleAccepts(provider, rule) {

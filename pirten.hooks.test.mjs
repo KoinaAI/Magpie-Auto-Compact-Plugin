@@ -842,6 +842,24 @@ test('dedicated routing and login agree on the first rule and the configured mod
     }
   }));
 
+test('a dedicated provider can override legacy thresholds without changing the login URL or state directory', () =>
+  inState({ transportModels: ['model'], providerRules: [
+    { match: 'https://first.example', modelPrefix: 'work/', turnLimit: 50 },
+    { match: 'pirten-compact', turnLimit: 1, transportBaseURL: 'https://other.example' },
+  ] }, async options => {
+    options.providerRules[1].stateDirectory = path.join(options.stateDirectory, 'ignored');
+    const plugin = await transport({}, options);
+    assert.equal((await plugin.auth.methods[0].authorize()).metadata.baseURL, 'https://first.example/v1');
+    const body = { ...request(), model: 'pirten-compact/model' };
+    const marked = await countRequest(body, { protocol: 'responses', options });
+    const ctx = { protocol: 'responses', provider: { id: 'pirten-compact', account: 'plugin' }, options, status: 200 };
+    onRequest(marked, ctx);
+    assert.equal(onResponse(success, ctx).usage.total_tokens, 1000000);
+    assert.equal((await readdir(options.stateDirectory)).filter(name => name.endsWith('.json')).length, 1);
+    options.providerRules[1].enabled = false;
+    assert.equal(await countRequest(body, { protocol: 'responses', options }), undefined);
+  }));
+
 test('the optional transport only sends credentials to the API base bound at login', async () => {
   assert.deepEqual(await transport({}, {}), {});
   const options = { transportModels: ['model'] };
