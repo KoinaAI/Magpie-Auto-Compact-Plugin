@@ -319,7 +319,7 @@ async function run(root, transport) {
   if (bundled) cpSync(app, path.join(portable, 'magpie.app'), { recursive: true });
   else copyFileSync(MAGPIE_SOURCE, binary);
   writeFileSync(path.join(portable, '.portable'), '');
-  for (const name of ['package.json', 'pirten.hooks.mjs', 'pirten.middleware.js', 'pirten.provider.mjs', 'page-service.mjs']) {
+  for (const name of ['package.json', 'index.js', 'pirten.hooks.mjs', 'pirten.middleware.js', 'pirten.provider.mjs', 'page-service.mjs']) {
     copyFileSync(path.join(ROOT, name), path.join(plugin, name));
   }
   cpSync(path.join(ROOT, 'page'), path.join(plugin, 'page'), { recursive: true });

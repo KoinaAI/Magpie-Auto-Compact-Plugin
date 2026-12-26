@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import vm from 'node:vm';
 import { DEFAULT_ORIGIN, modelItemLimit, providerRule, ruleOptions, signalTokens, tokenLimit, turnLimit } from './pirten.middleware.js';
-import transport from './pirten.provider.mjs';
+import transport from './index.js';
 import { listedProviders, settingsHandler } from './page-service.mjs';
 
 const read = file => readFile(new URL(file, import.meta.url), 'utf8');
@@ -444,6 +444,15 @@ test('saving preserves namespace boundaries, model families, bare prefixes and a
     assert.equal(providerRule('vendor2/model', rules), undefined);
     assert.equal(providerRule('bare-model', rules).match, 'third');
   }
+});
+
+test('Magpie discovers middleware and loads the service through the packaged index', async () => {
+  assert.equal(manifest.main, undefined);
+  assert.equal(manifest.exports, undefined);
+  assert.equal(manifest.magpie.middleware, './pirten.middleware.js');
+  assert.equal(manifest.magpie.hooks, './pirten.hooks.mjs');
+  assert.ok(manifest.files.includes('index.js'));
+  assert.deepEqual(await transport({}, manifest.magpie.options), {});
 });
 
 test('manifest, page and gateway agree on defaults, boundaries and legacy thresholds', () => {
