@@ -92,7 +92,10 @@
             </label>
           </div>
           <details class="advanced">
-            <summary data-copy="advanced">更多规则</summary>
+            <summary>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+              <span data-copy="advanced">更多规则</span>
+            </summary>
             <div class="toggle-row">
               <div><label for="history-recovery" data-copy="recovery">从已有历史补算轮数</label></div>
               <label class="switch">
@@ -123,9 +126,12 @@
           </details>
         </div>
       </section>
-      <details class="advanced shared" id="shared">
-        <summary data-copy="shared">插件设置</summary>
-        <div class="card">
+      <details class="advanced shared card" id="shared">
+        <summary>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+          <span data-copy="shared">插件设置</span>
+        </summary>
+        <div class="shared-fields">
           <label class="field" for="state-directory">
             <span data-copy="stateDirectory">状态目录</span>
             <input id="state-directory" type="text" spellcheck="false">
