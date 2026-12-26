@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 import transport from './pirten.provider.mjs';
+import { syncIdHeaders } from './local-relay.mjs';
 import { onRequest as countRequest, onResponse as countResponse } from './pirten.hooks.mjs';
-import { events, historyUsage, onEvent, onProvider, onRequest, onResponse } from './pirten.middleware.js';
+import { events, historyUsage, INTERNAL_MARKER, RELAY_FIELD, onEvent, onProvider, onRequest, onResponse } from './pirten.middleware.js';
 
 const provider = { id: 'pirten', origin: 'https://free.pirten.com' };
 const defaultOptions = { match: 'https://free.pirten.com', turnLimit: 78, modelItemLimit: 0, tokenLimit: 180000 };
@@ -620,6 +621,20 @@ test('provider policy edits preserve counters and entirely disabled triggers ski
     const rotationOnly = await count();
     assert.equal(rotationOnly.__magpie_pirten_turn_limit_v1.attempts, 0);
     assert.notEqual(upstream(rotationOnly, options).outgoing.client_metadata.session_id, 'session');
+  }));
+
+test('untrusted relay tickets cannot skip provider counters and malformed metadata cannot break header sync', () =>
+  inState({ providerRules: [{ match: 'alpha' }] }, async options => {
+    const body = { ...request(), model: 'alpha/model', [RELAY_FIELD]: 'unissued-ticket' };
+    const marked = await countRequest(body, {
+      protocol: 'responses', agent: 'codex', model: body.model, options,
+      origin: 'local', path: '/v1/responses',
+    });
+    assert.equal(Object.hasOwn(marked, RELAY_FIELD), false);
+    assert.equal(marked[INTERNAL_MARKER].attempts, 1);
+    const headers = new Headers({ 'session-id': 'unchanged' });
+    assert.equal(syncIdHeaders(headers, { client_metadata: '{broken json' }), undefined);
+    assert.equal(headers.get('session-id'), 'unchanged');
   }));
 
 test('all eight feature combinations preserve independent rotation, trimming and signalling', async () => {

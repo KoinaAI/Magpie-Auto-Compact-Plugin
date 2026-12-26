@@ -9,7 +9,7 @@
   "license": "AGPL-3.0-only",
   "description": "Magpie 自动压缩插件，按供应商配置 Codex 的轮数和上下文限制",
   "type": "module",
-  "files": ["index.js", "page/*.js", "page/*.html", "page/*.css", "page/icon.svg", "provider-catalog.mjs", "pirten.middleware.js", "pirten.hooks.mjs", "pirten.provider.mjs", "pirten.middleware.test.mjs", "pirten.hooks.test.mjs", "page.test.mjs", "test/*.mjs", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
+  "files": ["index.js", "local-relay.mjs", "page/*.js", "page/*.html", "page/*.css", "page/icon.svg", "provider-catalog.mjs", "pirten.middleware.js", "pirten.hooks.mjs", "pirten.provider.mjs", "pirten.middleware.test.mjs", "pirten.hooks.test.mjs", "page.test.mjs", "test/*.mjs", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
   "scripts": {
     "test": "node --test pirten.middleware.test.mjs pirten.hooks.test.mjs page.test.mjs",
     "test:integration": "node test/native-compaction.integration.mjs"
@@ -41,8 +41,8 @@
       "tokenLimit": 180000,
       "historyRecovery": true,
       "rotateIds": false,
+      "syncHeaders": false,
       "fallbackTrim": true,
-      "transportModels": [],
       "signalTokens": 1000000,
       "stateDirectory": ""
     }

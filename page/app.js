@@ -4,6 +4,7 @@
   const switches = {
     enabled: 'enabled', turnLimitEnabled: 'turn-enabled', tokenLimitEnabled: 'token-enabled',
     autoCompact: 'auto-compact', fallbackTrim: 'fallback-trim', historyRecovery: 'history-recovery', rotateIds: 'rotate-ids',
+    syncHeaders: 'sync-headers',
   };
   const numbers = {
     turnLimit: 'turn-limit', tokenLimit: 'token-limit', modelItemLimit: 'item-limit', signalTokens: 'signal-tokens',
@@ -16,16 +17,19 @@
     compactTitle: 'Codex native compaction', compactHelp: 'When any limit is reached, a successful reply asks Codex for a summary.',
     fallbackTrim: 'Trim history locally', fallbackHelp: 'Shorten oversized requests, fallback histories and retries after a failed checkpoint.',
     advanced: 'More rules', recovery: 'Count previous replies in this window', rotate: 'Rotate IDs per context window',
-    rotateHelp: 'May reduce cache hits. Regular providers rotate IDs in the request body only.',
+    rotateHelp: 'Start each new context window with fresh session IDs. This may reduce prompt cache hits.',
+    syncHeaders: 'Rotate header IDs too',
+    syncHelp: 'For providers that check IDs in both headers and the body. Local Codex requests use the same model and sign-in through Magpie.',
+    legacySyncHelp: 'Rotate the header IDs on this existing dedicated connection.',
     items: 'Model output items', itemsHelp: '0 disables this limit. Reasoning and parallel tool calls count separately.',
     signal: 'Compaction signal (total_tokens)', signalHelp: 'Set above the Codex threshold. The displayed total includes this signal.',
     shared: 'Plugin settings', stateDirectory: 'State directory',
     stateHelp: 'Stores request counts, input usage and compaction status per provider. Leave blank to use the Magpie config directory.',
-    transportTitle: 'Dedicated provider (optional)',
-    transportIntro: 'Leave both fields blank for automatic compaction alone. Configure them to rotate session IDs in headers and the request body together.',
+    transportTitle: 'Legacy dedicated provider',
+    transportIntro: 'These settings belong to your previous connection. For other providers, enable “Rotate header IDs too” directly.',
     transportURL: 'Upstream API base URL', transportURLHelp: 'Use HTTPS. Loopback addresses also support HTTP.',
     transportModels: 'Model IDs (one per line)',
-    transportHelp: 'Save, then sign in to Magpie Auto Compact under Providers. Refresh this list, enable rules for that provider and turn on “Rotate IDs per context window”.',
+    transportHelp: 'After changing the API address, sign in to Magpie Auto Compact again under Providers.',
     noTrigger: 'No compaction trigger is enabled.', reset: 'Reset this rule', save: 'Save settings',
   };
   const messages = {
@@ -132,6 +136,10 @@
     byId('turn-limit').disabled = !limits || !turns;
     byId('token-limit').disabled = !limits || !tokens;
     byId('history-recovery').disabled = !native || !turns;
+    byId('sync-headers').disabled = !enabled || !byId('rotate-ids').checked;
+    byId('sync-help').hidden = !!current?.dedicated;
+    byId('legacy-sync-help').hidden = !current?.dedicated;
+    byId('transport-settings').hidden = !current?.dedicated;
     byId('item-limit').disabled = byId('signal-tokens').disabled = !native;
     byId('no-trigger').hidden = (limits && (tokens || turns)) || (native && Number(byId('item-limit').value) > 0);
     if (current) {
@@ -146,7 +154,7 @@
     if (current) current.button.setAttribute('aria-pressed', 'false');
     current = row;
     if (row) {
-      const values = row.draft ?? config.policy(options, row.entry);
+      const values = row.draft ?? config.policy(options, row.entry, row.dedicated);
       byId('rule-title').textContent = row.title;
       for (const [key, id] of Object.entries(switches)) byId(id).checked = values[key];
       for (const [key, id] of Object.entries(numbers)) byId(id).value = String(values[key]);
@@ -231,7 +239,8 @@
         records.push(row);
         matches.push(row);
       }
-      const dedicated = options.transportModels?.length > 0 && (id === transportId || id === transportId + '-plugin');
+      const dedicated = (options.transportModels?.length > 0 || options.transportProvider === transportId) &&
+        (id === transportId || id === transportId + '-plugin');
       const name = dedicated ? 'Magpie Auto Compact' : provider.name?.trim() || id;
       for (const row of matches) {
         row.icon = provider.icon;
@@ -280,6 +289,7 @@
 
   function edit() {
     if (!current) return;
+    if (!byId('rotate-ids').checked) byId('sync-headers').checked = false;
     const draft = {};
     for (const [key, id] of Object.entries(switches)) draft[key] = byId(id).checked;
     for (const [key, id] of Object.entries(numbers)) draft[key] = byId(id).value;
@@ -312,6 +322,7 @@
   function sharedOptions() {
     const result = { ...options };
     if (sharedEdits.has('state-directory')) result.stateDirectory = byId('state-directory').value.trim();
+    if (!visible.some(row => row.dedicated)) return result;
     if (!sharedEdits.has('transport-models') && !sharedEdits.has('transport-url')) return result;
     const names = config.modelNames(byId('transport-models').value);
     if (names.some(name => /[\s\x00-\x1f\x7f]/.test(name) ||

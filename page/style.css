@@ -140,10 +140,18 @@ h2 { font-size: 14px; font-weight: 620; line-height: 1.35; }
 }
 .advanced[open] > summary svg { transform: rotate(90deg); }
 .advanced > .toggle-row { margin-inline: var(--inset); }
+.advanced > .dependent {
+  margin: 0 var(--inset) 14px calc(var(--inset) + 6px);
+  padding: 0 0 0 14px;
+  border-top: 0;
+  border-left: 2px solid var(--page-line);
+}
+.dependent:has(input:disabled) { color: var(--page-muted); }
+.dependent:has(input:checked) { border-color: var(--page-accent); }
 .advanced > summary + .toggle-row { border-top: 0; }
 .advanced > .field-grid { margin: 0 var(--inset) var(--inset); padding-top: 14px; border-top: 1px solid var(--page-line); }
 .shared-fields { padding: var(--inset); }
-#transport-settings { margin-top: var(--inset); padding-top: var(--inset); border-top: 1px solid var(--page-line); }
+#transport-settings { margin: var(--inset); padding-top: var(--inset); border-top: 1px solid var(--page-line); }
 #transport-settings h3 { margin: 0; font-size: 13px; font-weight: 600; }
 #transport-settings p { margin-top: 5px; color: var(--page-muted); font-size: 12px; }
 #transport-settings .field { margin-top: 13px; }

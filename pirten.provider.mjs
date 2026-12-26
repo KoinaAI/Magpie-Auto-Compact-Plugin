@@ -2,6 +2,7 @@
 // A normal onProvider callback has no access to the outgoing HTTP headers.
 import { ruleOptions, transportEndpoint, transportId, transportModel, transportRule } from './pirten.middleware.js';
 import { startCatalog } from './provider-catalog.mjs';
+import { syncIdHeaders } from './local-relay.mjs';
 
 const NAME = 'Magpie Auto Compact';
 
@@ -27,17 +28,7 @@ function requestHeaders(init, key, rotate) {
 
   // Use only the already-transformed body of this particular routing attempt.
   // Never keep a global "current window" across concurrent requests.
-  const body = JSON.parse(init.body);
-  const raw = body.client_metadata;
-  const client = typeof raw === 'string' ? JSON.parse(raw) : raw;
-  if (!client?.session_id || !client['x-codex-window-id']) return headers;
-  const turn = client['x-codex-turn-metadata'];
-  headers.set('session-id', client.session_id);
-  headers.set('thread-id', client.thread_id || client.session_id);
-  headers.set('x-codex-window-id', client['x-codex-window-id']);
-  if (turn) headers.set('x-codex-turn-metadata', typeof turn === 'string' ? turn : JSON.stringify(turn));
-  else headers.delete('x-codex-turn-metadata');
-  for (const name of ['session_id', 'thread_id', 'conversation_id']) headers.delete(name);
+  syncIdHeaders(headers, JSON.parse(init.body));
   return headers;
 }
 
@@ -47,7 +38,8 @@ export default async function autoCompact(input, options = {}) {
   if (!Array.isArray(names) || !names.length) return {};
   const id = transportId(options);
   const baseURL = apiBase(options);
-  const rotate = ruleOptions(options, transportRule(options))?.rotateIds === true;
+  const rule = transportRule(options);
+  const rotate = ruleOptions(options, rule)?.rotateIds === true && rule.syncHeaders !== false;
   const models = Object.fromEntries(names.map(value => {
     const name = transportModel(value);
     if (!name) throw new Error('transportModels must contain model IDs');

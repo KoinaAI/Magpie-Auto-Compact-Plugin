@@ -3,9 +3,10 @@ import { lstat, mkdir, open, opendir, readFile, rename, unlink } from "node:fs/p
 import os from "node:os";
 import path from "node:path";
 import {
-  DEFAULT_ORIGIN, INTERNAL_MARKER, estimateTokens, historyUsage, isCompactionRequest,
+  DEFAULT_ORIGIN, INTERNAL_MARKER, RELAY_FIELD, estimateTokens, historyUsage, isCompactionRequest,
   modelItemLimit, providerRule, ruleAccepts, ruleOptions, signalTokens, tokenLimit, turnLimit, turnMetadata,
 } from "./pirten.middleware.js";
+import { prepareRelay, receiveRelay, releaseRelay } from "./local-relay.mjs";
 
 const LOCK_STALE_MS = 10000;
 // Leave headroom for returning to Magpie's default 1 s hook deadline.
@@ -317,8 +318,15 @@ async function rotationIds(directory, identity, budget) {
 
 export async function onRequest(body, ctx) {
   const budget = { signal: ctx.signal, deadline: Date.now() + STATE_BUDGET_MS };
-  if (ctx.state) delete ctx.state.pirtenCounterSample;
+  const state = ctx.state || (ctx.state = {});
+  delete state.pirtenCounterSample;
   if (!object(body) || ctx.protocol !== "responses") return;
+  if (Object.hasOwn(body, RELAY_FIELD)) {
+    const forwarded = receiveRelay(body, ctx);
+    if (forwarded) return forwarded;
+    body = { ...body };
+    delete body[RELAY_FIELD];
+  }
   const config = object(ctx.options) ? ctx.options : {};
   const selected = providerRule(id(ctx.model) || id(body.model), config);
   if (!selected) return;
@@ -340,8 +348,13 @@ export async function onRequest(body, ctx) {
   checkBudget(budget);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const rotation = options.rotateIds === true ? await rotationIds(directory, identity, budget) : undefined;
+  async function marked(fields) {
+    const marker = { version: 1, rule, compact: identity.compact, rotation, ...fields };
+    const relay = options.syncHeaders ? await prepareRelay(ctx, body, marker) : undefined;
+    return { ...body, [INTERNAL_MARKER]: relay ? { ...marker, relay } : marker };
+  }
   if (!count) {
-    return { ...body, [INTERNAL_MARKER]: { version: 1, rule, attempts: 0, compact: identity.compact, rotation } };
+    return marked({ attempts: 0 });
   }
   const key = createHash("sha256").update(JSON.stringify([
     identity.key, identity.providerScope, identity.thread, identity.session, identity.window, identity.contextWindow,
@@ -379,7 +392,6 @@ export async function onRequest(body, ctx) {
     await atomicWrite(file, JSON.stringify({ ...previous, version: 1, attempts: next }) + "\n", budget);
     return next;
   });
-  const state = ctx.state || (ctx.state = {});
   // The asynchronous hook sees the pre-routing body, not onProvider's
   // trimmed history. Never pair its original size with a shortened prompt.
   const mayTrim = !incremental && options.fallbackTrim !== false &&
@@ -390,24 +402,11 @@ export async function onRequest(body, ctx) {
   };
   // Maintenance failures must never change the outcome of a request.
   void sweepCounters(directory, file).catch(() => {});
-  return {
-    ...body,
-    [INTERNAL_MARKER]: {
-      version: 1,
-      rule,
-      attempts,
-      modelItems: usage.modelItems,
-      estimatedTokens,
-      estimateVerified,
-      serializedSize,
-      compact: identity.compact,
-      recovery,
-      rotation,
-    },
-  };
+  return marked({ attempts, modelItems: usage.modelItems, estimatedTokens, estimateVerified, serializedSize, recovery });
 }
 
 export async function onResponse(reply, ctx) {
+  releaseRelay(ctx);
   const budget = { signal: ctx.signal, deadline: Date.now() + STATE_BUDGET_MS };
   const sample = ctx.state?.pirtenCounterSample;
   if (!sample) return;

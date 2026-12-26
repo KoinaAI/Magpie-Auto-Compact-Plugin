@@ -9,8 +9,8 @@
     modelItemLimit: 0,
     historyRecovery: true,
     rotateIds: false,
+    syncHeaders: false,
     fallbackTrim: true,
-    transportModels: [],
     signalTokens: 1000000,
     stateDirectory: '',
   });
@@ -70,7 +70,7 @@
     return Number.isSafeInteger(value) && value > 0 ? value : fallback;
   }
 
-  function policy(options, entry) {
+  function policy(options, entry, dedicated = false) {
     const source = { ...options, ...entry };
     return {
       enabled: Boolean(entry) && entry.enabled !== false,
@@ -82,6 +82,7 @@
       modelItemLimit: source.modelItemLimit <= 100000 ? positive(source.modelItemLimit, 0) : 0,
       historyRecovery: source.historyRecovery !== false,
       rotateIds: source.rotateIds === true,
+      syncHeaders: source.rotateIds === true && (dedicated ? entry?.syncHeaders !== false : entry?.syncHeaders === true),
       fallbackTrim: source.fallbackTrim !== false,
       signalTokens: positive(source.signalTokens, defaults.signalTokens),
     };

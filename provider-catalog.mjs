@@ -3,6 +3,7 @@
 import { watch } from 'node:fs';
 import { open, rename, unlink } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { RELAY_NAME, relayModel } from './pirten.middleware.js';
 
 export function localGateway(address) {
   const gateway = new URL('http://' + address);
@@ -29,6 +30,7 @@ export async function listedProviders(address) {
   const ids = new Set();
   for (const model of models) {
     if (typeof model?.id !== 'string' || !model.id) continue;
+    if (relayModel(model.id) && model.name === RELAY_NAME) continue;
     const slash = model.id.indexOf('/');
     const provider = slash > 0 ? model.id.slice(0, slash) : model.owned_by;
     if (typeof provider === 'string' && provider) ids.add(provider);

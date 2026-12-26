@@ -370,8 +370,59 @@ test('edits and resets during a save remain unsaved until the new draft is persi
   }
 });
 
-test('dedicated settings accept the same endpoints and model IDs as login without changing ordinary rules', async () => {
-  const { controls, host, input, save } = await openSettings({ providerRules: [{ match: 'work' }] });
+test('header rotation is opt-in per provider, follows its parent and uses the existing connection', async () => {
+  const { controls, host, input, save, select, label, refresh, ids } = await openSettings({ syncHeaders: true });
+  assert.equal(controls['transport-settings'].hidden, true);
+  assert.doesNotMatch(html.slice(html.indexOf('id="shared"')), /transport-|sync-headers/);
+  input('enabled', true);
+  assert.equal(controls['sync-headers'].disabled, true);
+  input('rotate-ids', true);
+  assert.equal(controls['sync-headers'].disabled, false);
+  assert.equal(controls['sync-headers'].checked, false);
+  input('sync-headers', true);
+  select('work');
+  input('enabled', true);
+  input('rotate-ids', true);
+  assert.equal(controls['sync-headers'].checked, false);
+  assert.equal(controls['transport-settings'].hidden, true);
+  select('pirten');
+  assert.equal(controls['sync-headers'].checked, true);
+  await save();
+  const policy = id => ruleOptions(host.options, providerRule(id + '/model', host.options).entry);
+  assert.equal(policy('pirten').syncHeaders, true);
+  assert.equal(policy('work').syncHeaders, false);
+  assert.equal(policy('work').rotateIds, true);
+  assert.equal(host.options.transportModels, undefined);
+  assert.equal(host.options.transportBaseURL, undefined);
+  host.listed = ['work'];
+  await refresh();
+  assert.deepEqual(ids(), ['work']);
+  input('sync-headers', true);
+  await save();
+  assert.equal(policy('work').syncHeaders, true);
+  host.listed.push('pirten');
+  await refresh();
+  select('pirten');
+  assert.equal(controls['sync-headers'].checked, true);
+  host.theme({ lang: 'en' });
+  assert.match(label('syncHelp'), /same model/);
+  input('rotate-ids', false);
+  assert.equal(controls['sync-headers'].disabled, true);
+  assert.equal(controls['sync-headers'].checked, false);
+  await save();
+  assert.equal(policy('pirten').syncHeaders, false);
+  assert.equal(policy('work').syncHeaders, true);
+});
+
+test('legacy settings appear only under the dedicated connection and validate the same data as login', async () => {
+  const id = 'magpie-auto-compact';
+  const rules = [{ match: 'work' }, { match: id }];
+  const { controls, host, input, save, select } = await openSettings({ providerRules: rules,
+    transportModels: ['old'], transportBaseURL: 'https://example.org/v1',
+  }, { providers: [{ id: 'work' }, { id }], listed: ['work', id] });
+  assert.equal(controls['transport-settings'].hidden, true);
+  select(id);
+  assert.equal(controls['transport-settings'].hidden, false);
   const submit = async (url, model) => {
     input('transport-url', url);
     input('transport-models', model);
@@ -397,7 +448,7 @@ test('dedicated settings accept the same endpoints and model IDs as login withou
     await submit(url, ' gpt\nvendor/gpt, gpt ');
     assert.equal(host.options.transportBaseURL, url);
     assert.deepEqual(host.options.transportModels, ['gpt', 'vendor/gpt']);
-    assert.deepEqual(host.options.providerRules, [{ match: 'work' }]);
+    assert.deepEqual(host.options.providerRules, rules);
     const plugin = await transport({}, host.options);
     assert.equal(plugin.auth.provider, 'magpie-auto-compact');
     const config = { provider: {} };
@@ -410,13 +461,16 @@ test('dedicated connections keep their login and model prefix while the page use
   for (const id of ['magpie-auto-compact', 'magpie-auto-compact-plugin', 'pirten-compact', 'pirten-compact-plugin']) {
     const login = id.replace(/-plugin$/, '');
     const options = {
-      providerRules: [{ match: id, turnLimit: 12 }], transportModels: ['model'], transportBaseURL: 'https://example.org/v1',
+      providerRules: [{ match: id, turnLimit: 12, rotateIds: true }], transportModels: ['model'], transportBaseURL: 'https://example.org/v1',
     };
     assert.equal((await transport({}, options)).auth.provider, login);
     const { controls, host, label, input, save } = await openSettings(options, {
       providers: [{ id }], listed: [id],
     });
     assert.equal(controls['rule-title'].textContent, 'Magpie Auto Compact');
+    assert.equal(controls['sync-headers'].checked, true);
+    assert.equal(controls['legacy-sync-help'].hidden, false);
+    input('sync-headers', false);
     assert.equal(controls['rule-description'].textContent, '专用入口 · 已启用规则');
     assert.doesNotMatch(controls['provider-list'].children[0].title, /pirten/i);
     assert.match(label('transportHelp'), /Magpie Auto Compact/);
@@ -430,6 +484,7 @@ test('dedicated connections keep their login and model prefix while the page use
     assert.equal(plugin.auth.provider, login);
     const rule = providerRule(id + '/vendor/new', host.options);
     assert.equal(rule.entry.turnLimit, 20);
+    assert.equal(rule.entry.syncHeaders, false);
     assert.equal(rule.transport, true);
     assert.equal(providerRule(id + '/missing', host.options), undefined);
   }
@@ -438,7 +493,7 @@ test('dedicated connections keep their login and model prefix while the page use
 test('temporarily clearing the model list preserves a previous login even before a rule is created', async () => {
   const { host, input, save } = await openSettings({
     providerRules: [], transportModels: ['gpt'], transportBaseURL: 'https://example.org/v1',
-  });
+  }, { providers: [{ id: 'pirten-compact' }], listed: ['pirten-compact'] });
   input('transport-models', '');
   await save();
   assert.deepEqual(await transport({}, host.options), {});
@@ -531,6 +586,7 @@ test('stale catalogs stay hidden and refresh through the parent asset bridge', a
 
 test('the catalog publishes only active IDs and keeps the last valid file on a gateway failure', async t => {
   let catalog = { data: [{ id: 'work/vendor/model' }, { id: 'work/gpt' }, { id: 'plain', owned_by: 'office' }, null, {}] };
+  catalog.data.push({ id: 'magpie-auto-compact-local/window', name: 'Auto Compact · Internal' });
   const server = createServer((request, response) => {
     assert.equal(request.url, '/v1/models');
     response.end(JSON.stringify(catalog));

@@ -18,7 +18,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { estimateTokens } from '../pirten.middleware.js';
+import { INTERNAL_MARKER, RELAY_FIELD, RELAY_ID, estimateTokens } from '../pirten.middleware.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 function executable(name, configured, fallback) {
@@ -297,6 +297,8 @@ async function checkProviders(binary, env, root, baseUrl, plugin) {
 
 async function run(root, transport) {
   const rotated = Boolean(transport);
+  const local = transport === 'local';
+  const dedicated = rotated && !local;
   const target = rotated ? TOOL_REQUESTS : TURN_LIMIT + 2;
   let ordinary = 0;
   let scenario = 'turns';
@@ -312,7 +314,7 @@ async function run(root, transport) {
   if (bundled) cpSync(app, path.join(portable, 'magpie.app'), { recursive: true });
   else copyFileSync(MAGPIE_SOURCE, binary);
   writeFileSync(path.join(portable, '.portable'), '');
-  for (const name of ['package.json', 'index.js', 'pirten.hooks.mjs', 'pirten.middleware.js', 'pirten.provider.mjs', 'provider-catalog.mjs']) {
+  for (const name of ['package.json', 'index.js', 'local-relay.mjs', 'pirten.hooks.mjs', 'pirten.middleware.js', 'pirten.provider.mjs', 'provider-catalog.mjs']) {
     copyFileSync(path.join(ROOT, name), path.join(plugin, name));
   }
   cpSync(path.join(ROOT, 'page'), path.join(plugin, 'page'), { recursive: true });
@@ -377,7 +379,8 @@ async function run(root, transport) {
         headerTurn: JSON.parse(request.headers['x-codex-turn-metadata'] || '{}'),
         authorized: request.headers.authorization === 'Bearer local-integration-fixture',
         inputItems: Array.isArray(body.input) ? body.input.length : 0,
-        markerLeaked: Object.hasOwn(body, '__magpie_pirten_turn_limit_v1'),
+        markerLeaked: Object.hasOwn(body, INTERNAL_MARKER) || Object.hasOwn(body, RELAY_FIELD),
+        model: body.model,
       };
       if (process.env.PIRTEN_DEBUG && (!requests.length || row.compact || ordinary % TURN_LIMIT === 0)) {
         console.log(request.url, row);
@@ -459,16 +462,20 @@ async function run(root, transport) {
       tokenLimit: 180000,
       rotateIds: transport === 'pirten-compact',
       fallbackTrim: true,
-      transportModels: rotated ? [MODEL] : [],
+      transportModels: dedicated ? [MODEL] : [],
       stateDirectory: state,
     };
+    if (local) {
+      options.providerRules[0] = { match: PROVIDER, rotateIds: true, syncHeaders: true };
+      options.providerRules[1].rotateIds = true;
+    }
     if (transport === 'magpie-auto-compact') {
       options.transportProvider = transport;
       options.transportBaseURL = endpoint;
       options.providerRules.push({ match: transport, rotateIds: true });
     }
     runMagpie(binary, ['plugin', 'options', plugin, JSON.stringify(options)], env, root);
-    if (rotated) runMagpie(binary, ['plugin', 'login', transport, 'api'], env, root, 'local-integration-fixture\n');
+    if (dedicated) runMagpie(binary, ['plugin', 'login', transport, 'api'], env, root, 'local-integration-fixture\n');
     else {
       for (const [id, model, key] of [[PROVIDER, MODEL, 'local-integration-fixture'], ['work', 'work-model', 'local-work-fixture']]) {
         runMagpie(binary, ['provider', 'add', id, 'id=' + id, 'responses=' + endpoint + '/v1',
@@ -497,7 +504,7 @@ async function run(root, transport) {
 
     const cleanClientHome = path.join(root, 'client');
     mkdirSync(cleanClientHome);
-    client = new AppServerClient(CODEX_SOURCE, { ...env, CODEX_HOME: cleanClientHome }, baseUrl, transport || PROVIDER);
+    client = new AppServerClient(CODEX_SOURCE, { ...env, CODEX_HOME: cleanClientHome }, baseUrl, dedicated ? transport : PROVIDER);
     await client.start();
     const turnEvents = [];
     for (let number = 1; number <= (rotated ? 1 : target); number++) {
@@ -551,6 +558,7 @@ async function run(root, transport) {
       }
       for (const row of requests.slice(start, end)) {
         assert.ok(!row.markerLeaked);
+        assert.equal(row.model, MODEL);
         assert.equal(row.clientSession, first.clientSession);
         assert.equal(row.clientSession, row.nestedSession);
         assert.equal(row.clientThread, row.thread);
@@ -582,6 +590,16 @@ async function run(root, transport) {
       sessions: sessions.size, contexts: contexts.size, idHeaders: requests[0].idHeaders,
       inputItems: compactions.map(n => [requests[n - 2].inputItems, requests[n].inputItems]),
     }));
+    if (local) {
+      const ledger = readFileSync(path.join(portable, 'data', 'usage.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+      const original = ledger.filter(row => row.provider === PROVIDER);
+      const relay = ledger.filter(row => row.provider === RELAY_ID);
+      assert.equal(original.length, requests.length);
+      assert.equal(relay.length, requests.length);
+      assert.ok(original.every(row => row.in === 10 && row.out === 2));
+      assert.ok(relay.every(row => row.in === 0 && row.out === 0 && !row.cache_read && !row.cache_write));
+      console.log(JSON.stringify({ verified: true, upstreamCalls: original.length, relayTokens: 0 }));
+    }
     if (!rotated) {
       async function startScenario(name) {
         await client.close();
@@ -670,7 +688,7 @@ async function run(root, transport) {
 }
 
 async function main() {
-  for (const transport of [undefined, 'pirten-compact', 'magpie-auto-compact']) {
+  for (const transport of [undefined, 'local', 'pirten-compact', 'magpie-auto-compact']) {
     const root = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'magpie-pirten-native-'));
     try { await run(root, transport); }
     finally { rmSync(root, { recursive: true, force: true }); }

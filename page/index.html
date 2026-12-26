@@ -105,10 +105,21 @@
             <div class="toggle-row">
               <div>
                 <label for="rotate-ids" data-copy="rotate">按上下文窗口轮换 ID</label>
-                <p data-copy="rotateHelp">可能减少提示缓存命中。普通供应商只轮换请求体里的 ID。</p>
+                <p data-copy="rotateHelp">压缩后为新窗口生成一组会话 ID，可能降低提示缓存命中率。</p>
               </div>
               <label class="switch">
                 <input id="rotate-ids" type="checkbox"><span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+            <div class="toggle-row dependent">
+              <div>
+                <label for="sync-headers" data-copy="syncHeaders">同步轮换请求头 ID</label>
+                <p id="sync-help" data-copy="syncHelp">供应商同时检查请求头和请求体时开启。本机 Codex 通过 Magpie 转发，沿用原模型和登录信息。</p>
+                <p id="legacy-sync-help" data-copy="legacySyncHelp" hidden>通过已登录的专用入口同步轮换请求头里的会话 ID。</p>
+              </div>
+              <label class="switch">
+                <input id="sync-headers" type="checkbox" disabled aria-describedby="sync-help">
+                <span class="switch-track" aria-hidden="true"></span>
               </label>
             </div>
             <div class="field-grid">
@@ -123,6 +134,20 @@
                 <small data-copy="signalHelp">需高于 Codex 自动压缩阈值。显示的总用量会包含此值。</small>
               </label>
             </div>
+            <section id="transport-settings" hidden aria-labelledby="transport-title">
+              <h3 id="transport-title" data-copy="transportTitle">旧版专用入口</h3>
+              <p data-copy="transportIntro">这里管理之前单独登录的入口。其他供应商可以直接开启「同步轮换请求头 ID」。</p>
+              <label class="field" for="transport-url">
+                <span data-copy="transportURL">上游 API 地址</span>
+                <input id="transport-url" type="text" spellcheck="false" placeholder="https://api.example.com/v1">
+                <small data-copy="transportURLHelp">使用 HTTPS 地址。本机回环地址也支持 HTTP。</small>
+              </label>
+              <label class="field" for="transport-models">
+                <span data-copy="transportModels">模型 ID（每行一个）</span>
+                <textarea id="transport-models" rows="2" spellcheck="false" placeholder="gpt-5.4" aria-describedby="transport-help"></textarea>
+              </label>
+              <p id="transport-help" data-copy="transportHelp">更改地址后，需要在「供应商」中重新登录 Magpie Auto Compact。</p>
+            </section>
           </details>
         </div>
       </section>
@@ -137,20 +162,6 @@
             <input id="state-directory" type="text" spellcheck="false">
             <small data-copy="stateHelp">按供应商记录请求轮数、输入量和压缩状态。留空时使用 Magpie 的默认配置目录。</small>
           </label>
-          <section id="transport-settings" aria-labelledby="transport-title">
-            <h3 id="transport-title" data-copy="transportTitle">专用入口（可选）</h3>
-            <p data-copy="transportIntro">只用自动压缩时，下面两项留空即可。需要同步轮换请求头和请求体中的会话 ID 时再填写。</p>
-            <label class="field" for="transport-url">
-              <span data-copy="transportURL">上游 API 地址</span>
-              <input id="transport-url" type="text" spellcheck="false" placeholder="https://api.example.com/v1">
-              <small data-copy="transportURLHelp">使用 HTTPS 地址。本机回环地址也支持 HTTP。</small>
-            </label>
-            <label class="field" for="transport-models">
-              <span data-copy="transportModels">模型 ID（每行一个）</span>
-              <textarea id="transport-models" rows="2" spellcheck="false" placeholder="gpt-5.4" aria-describedby="transport-help"></textarea>
-            </label>
-            <p id="transport-help" data-copy="transportHelp">保存后，在「供应商」中登录 Magpie Auto Compact。回到这里刷新列表，为该入口启用规则并打开「按上下文窗口轮换 ID」。</p>
-          </section>
         </div>
       </details>
       <footer class="actions">

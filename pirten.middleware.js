@@ -26,9 +26,16 @@ function origin(value) {
 
 const TRANSPORT_ID = 'magpie-auto-compact';
 const LEGACY_TRANSPORT_ID = 'pirten-compact';
+export const RELAY_ID = 'magpie-auto-compact-local';
+export const RELAY_FIELD = '__magpie_auto_compact_relay';
+export const RELAY_NAME = 'Auto Compact · Internal';
+
+export function relayModel(model) {
+  return model === RELAY_ID + '/window' || model === RELAY_ID + '-plugin/window';
+}
 
 // Magpie ties an existing login and the model namespace to the original ID.
-// The settings page stamps new connections when models are first added.
+// Older direct connections can coexist with per-provider header rotation.
 export function transportId(options) {
   if (options.transportProvider === TRANSPORT_ID || options.transportProvider === LEGACY_TRANSPORT_ID) {
     return options.transportProvider;
@@ -38,7 +45,7 @@ export function transportId(options) {
   return transportAlias(dedicated?.match, TRANSPORT_ID) ? TRANSPORT_ID : LEGACY_TRANSPORT_ID;
 }
 
-function transportAlias(id, base) {
+export function transportAlias(id, base) {
   return id === base || id === base + '-plugin';
 }
 
@@ -129,7 +136,8 @@ export function transportRule(options) {
 export function ruleOptions(options, entry) {
   if (!entry || entry.enabled === false) return;
   const selected = { ...options };
-  // State storage and the login endpoint are shared across all providers.
+  // Header forwarding is opt-in for an individual rule, never a global default.
+  selected.syncHeaders = entry.syncHeaders === true;
   for (const key of ['turnLimitEnabled', 'tokenLimitEnabled', 'modelItemLimit', 'autoCompact',
     'fallbackTrim', 'rotateIds', 'historyRecovery', 'signalTokens']) {
     if (Object.hasOwn(entry, key)) selected[key] = entry[key];
@@ -537,12 +545,20 @@ function fitResults(body, key, limit, note) {
 }
 
 export function onProvider(body, ctx) {
+  const relay = ctx.state?.[TURN_STATE]?.relay;
+  if (relay) {
+    // Only our local plugin receives a ticket, never a fallback provider.
+    if (ctx.provider?.account === 'plugin' && ctx.provider.id + '/window' === relay.model) {
+      return { ...body, [RELAY_FIELD]: relay.ticket };
+    }
+    return;
+  }
   const options = matchedOptions(ctx, body);
   if (!options) return;
   const native = ctx.protocol === 'responses' ? ctx.state?.[TURN_STATE] : undefined;
   let changed;
   if (options.rotateIds === true && native?.rotation &&
-      (!options.transportModels?.length || options.transportBaseURL != null || isTransport(ctx.provider))) {
+      (!options.transportModels?.length || options.transportBaseURL != null || options.syncHeaders || isTransport(ctx.provider))) {
     changed = rotateCodexMetadata(body, native.rotation);
   }
   // A successful reply is needed for a native signal. Protect oversized
@@ -618,7 +634,7 @@ function rotateMetadataValue(value, rotation, client = false) {
   return typeof value === 'string' ? JSON.stringify(updated) : updated;
 }
 
-function rotateCodexMetadata(body, rotation) {
+export function rotateCodexMetadata(body, rotation) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return;
   const rotated = { ...body };
   if (body.client_metadata) rotated.client_metadata = rotateMetadataValue(body.client_metadata, rotation, true);
@@ -634,7 +650,7 @@ export function onRequest(body, ctx) {
   state.pirtenCompaction = isCompactionRequest(body, ctx.path);
   const kind = turnMetadata(body).request_kind;
   state.pirtenAuxiliary = kind !== undefined && kind !== 'turn';
-  if (!body || !Object.hasOwn(body, INTERNAL_MARKER)) return;
+  if (!body || (!Object.hasOwn(body, INTERNAL_MARKER) && !Object.hasOwn(body, RELAY_FIELD))) return;
   const marker = body[INTERNAL_MARKER];
   if (marker?.version === 1 && Number.isSafeInteger(marker.attempts) && marker.attempts >= 0) {
     state[TURN_STATE] = marker;
@@ -642,6 +658,11 @@ export function onRequest(body, ctx) {
   }
   const clean = { ...body };
   delete clean[INTERNAL_MARKER];
+  delete clean[RELAY_FIELD];
+  const relay = state[TURN_STATE]?.relay;
+  if (relay && relayModel(relay.model)) {
+    clean.model = relay.model;
+  }
   return clean;
 }
 
@@ -709,9 +730,9 @@ function normalizedTurnLimitError(error) {
   return result;
 }
 
-export const events = ['response.completed', 'response.failed', 'error'];
+export const events = ['response.created', 'response.in_progress', 'response.completed', 'response.failed', 'response.incomplete', 'error'];
 
-export function onEvent(event, ctx) {
+function processEvent(event, ctx) {
   const options = responseOptions(ctx);
   if (!options || !event || typeof event !== 'object') return;
   if (event.type === 'response.completed') {
@@ -732,7 +753,7 @@ export function onEvent(event, ctx) {
   }
 }
 
-export function onResponse(reply, ctx) {
+function processResponse(reply, ctx) {
   const options = responseOptions(ctx);
   if (!options || !reply || typeof reply !== 'object') return;
   if (ctx.status >= 200 && ctx.status < 300) {
@@ -748,4 +769,38 @@ export function onResponse(reply, ctx) {
     const error = normalizedTurnLimitError(reply);
     return { ...reply, code: CONTEXT_LIMIT_CODE, message: error.message, error };
   }
+}
+
+// The actual provider has already booked these tokens. Tell Magpie the local
+// relay's copy is for context only, then return the exact usage to the client.
+function relayResponse(reply, state) {
+  if (!reply || typeof reply !== 'object') return;
+  const marker = state?.[TURN_STATE];
+  if (marker?.forwarded && reply.usage) {
+    const { input_tokens, output_tokens, input_tokens_details, total_tokens } = reply.usage;
+    const { cached_tokens, cache_write_tokens } = input_tokens_details || {};
+    return { ...reply, [RELAY_FIELD]: reply.usage, usage: {
+      input_tokens, output_tokens, input_tokens_details, total_tokens,
+      magpie_estimated: { input_tokens, output_tokens, cached_tokens, cache_write_tokens },
+    } };
+  }
+  if (marker?.relay) {
+    const result = { ...reply };
+    if (result.model) result.model = state.pirtenModel;
+    if (result[RELAY_FIELD]) result.usage = result[RELAY_FIELD];
+    delete result[RELAY_FIELD];
+    return result;
+  }
+}
+
+export function onEvent(event, ctx) {
+  const changed = processEvent(event, ctx);
+  const result = changed ?? event;
+  const response = relayResponse(result?.response, ctx.state);
+  return response ? { ...result, response } : changed;
+}
+
+export function onResponse(reply, ctx) {
+  const changed = processResponse(reply, ctx);
+  return relayResponse(changed ?? reply, ctx.state) ?? changed;
 }
