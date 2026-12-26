@@ -1,15 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import path from 'node:path';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import vm from 'node:vm';
-import { DEFAULT_ORIGIN, modelItemLimit, providerRule, signalTokens, tokenLimit, turnLimit } from './pirten.middleware.js';
+import { DEFAULT_ORIGIN, modelItemLimit, providerRule, ruleOptions, signalTokens, tokenLimit, turnLimit } from './pirten.middleware.js';
 import transport from './pirten.provider.mjs';
+import { listedProviders, settingsHandler } from './page-service.mjs';
 
-const root = import.meta.dirname;
+const read = file => readFile(new URL(file, import.meta.url), 'utf8');
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const manifest = JSON.parse(await read('package.json'));
+const [html, configSource, appSource] = await Promise.all(['settings.html', 'config.js', 'app.js'].map(file => read('page/' + file)));
+const context = vm.createContext({ URL });
+vm.runInContext(configSource, context);
+const config = context.AutoCompactConfig;
 
-// Run the shipped page scripts with the bridge and the subset of the DOM
-// they use. Bind static controls from the HTML so a renamed ID breaks tests.
+// Run the shipped scripts against the actual control names and Chinese labels.
 class PageElement {
   children = [];
   dataset = {};
@@ -18,29 +25,22 @@ class PageElement {
   value = '';
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren() { this.children = []; }
+  setAttribute(name, value) { this[name] = value; }
   addEventListener(type, listener) { this.listeners[type] = listener; }
   emit(type) { return this.listeners[type](); }
-  querySelectorAll(selector) {
-    assert.equal(selector, '.provider-rule');
-    return this.children.filter(child => child.className === 'provider-rule');
-  }
-  querySelector(selector) {
-    return this.children.flatMap(child => child.children).find(child =>
-      selector === '[data-rule-field="' + child.dataset.ruleField + '"]');
-  }
+  focus() { this.focused = true; }
 }
 
-async function openSettings(options = {}, save = async values => values) {
-  const html = await readFile(path.join(root, 'page/index.html'), 'utf8');
+async function openSettings(options = {}, overrides = {}) {
   const controls = {};
-  const inputs = [];
   const labels = [];
-  for (const [, tag, attributes] of html.matchAll(/<(\w+)\s+([^>]+)>/g)) {
+  for (const [, attributes, content] of html.matchAll(/<\w+\s+([^>]+)>([^<]*)/g)) {
     const element = new PageElement();
     const id = attributes.match(/\bid="([^"]+)"/)?.[1];
     const copy = attributes.match(/data-copy="([^"]+)"/)?.[1];
     if (id) controls[id] = element;
-    if (tag === 'input' || tag === 'textarea') inputs.push(element);
+    element.textContent = content.trim();
+    element.hidden = /\bhidden\b/.test(attributes);
     if (copy) {
       element.dataset.copy = copy;
       labels.push(element);
@@ -49,154 +49,317 @@ async function openSettings(options = {}, save = async values => values) {
   const document = {
     createElement: () => new PageElement(),
     getElementById: id => controls[id],
-    querySelectorAll: selector => ({
-      '[data-copy]': labels,
-      'input, textarea': inputs,
-      'input, textarea, button': [...inputs, controls['add-provider'], controls.reset, controls.save],
-    })[selector],
+    querySelectorAll: selector => {
+      assert.equal(selector, '[data-copy]');
+      return labels;
+    },
   };
-  let changeTheme;
+  const host = {
+    options, writes: [],
+    providers: [{ id: 'pirten', name: 'Pirten' }, { id: 'work', name: 'Office' }],
+    listed: ['pirten', 'work'],
+    ...overrides,
+  };
   const magpie = {
     ready: Promise.resolve({ lang: 'zh' }),
-    onTheme(callback) { changeTheme = callback; },
-    options: { get: async () => options, set: save },
+    onTheme(callback) { host.theme = callback; },
+    onVisibility(callback) { host.visibility = callback; },
+    async read(name) {
+      assert.equal(name, 'providers:list');
+      return host.providers;
+    },
+    options: {
+      get: async () => host.options,
+      async set(values) {
+        const next = structuredClone(values);
+        host.writes.push(next);
+        await host.beforeWrite?.();
+        host.options = next;
+        return next;
+      },
+    },
   };
-  const context = { document, magpie, URL };
-  for (const script of ['config.js', 'app.js']) {
-    vm.runInNewContext(await readFile(path.join(root, 'page', script), 'utf8'), context);
-  }
-  await new Promise(resolve => setImmediate(resolve));
-  return { controls, changeTheme, label: key => labels.find(item => item.dataset.copy === key).textContent };
+  const fetch = async path => {
+    assert.equal(path, 'enabled');
+    return { ok: !host.offline, json: async () => host.listed };
+  };
+  const sandbox = vm.createContext({ document, magpie, URL, fetch, AbortSignal });
+  vm.runInContext(configSource, sandbox);
+  vm.runInContext(appSource, sandbox);
+  await tick();
+  const buttons = () => controls['provider-list'].children;
+  return {
+    controls, host,
+    ids: () => buttons().map(button => button.dataset.provider),
+    select: id => buttons().find(button => button.dataset.provider === id).emit('click'),
+    label: key => labels.find(item => item.dataset.copy === key).textContent,
+    input(id, value) {
+      const control = controls[id];
+      if (typeof value === 'boolean') control.checked = value;
+      else control.value = String(value);
+      control.emit('input');
+    },
+    save: () => controls.save.emit('click'),
+    refresh: () => controls.refresh.emit('click'),
+  };
 }
 
-test('thresholds follow both switches and survive language changes and a bridge save', async () => {
-  let saved;
-  const { controls, changeTheme, label } = await openSettings({ autoCompact: false }, values => { saved = values; });
+test('only enabled providers with visible models can be selected, and a fresh install starts with no rules', async () => {
+  const { controls, host, ids, select, input, save } = await openSettings({ pagePort: 37111 }, {
+    providers: [{ id: 'off', off: true }, { id: 'work', name: 'Office' }, { id: 'none' }, { id: 'work' },
+      { id: 'hidden', enabled: false }, { id: 'paused', on: false }, { id: 'pirten' }],
+    listed: ['hidden', 'paused', 'off', 'pirten', 'work', 'gone'],
+  });
+  assert.deepEqual(ids(), ['work', 'pirten']);
+  assert.equal(controls['rule-title'].textContent, 'Office');
+  assert.equal(controls.enabled.checked, false);
+  assert.equal(controls['rule-fields'].hidden, true);
+  assert.equal(controls.save.disabled, true);
+  input('enabled', true);
+  input('turn-limit', 5);
+  input('token-enabled', false);
+  assert.equal(controls['token-limit'].disabled, true);
+  select('pirten');
+  assert.equal(controls.enabled.checked, false);
+  input('enabled', true);
+  input('turn-enabled', false);
+  input('token-limit', 72000);
+  input('fallback-trim', false);
+  assert.equal(controls['turn-limit'].disabled, true);
+  assert.equal(controls['history-recovery'].disabled, true);
+  select('work');
+  assert.equal(controls['turn-limit'].value, '5');
+  assert.equal(controls['token-enabled'].checked, false);
+  await save();
+  assert.equal(host.options.pagePort, 37111);
+  assert.equal(host.options.providerRules.length, 2);
+  const policy = model => ruleOptions(host.options, providerRule(model, host.options).entry);
+  assert.equal(turnLimit(policy('work/gpt')), 5);
+  assert.equal(tokenLimit(policy('work/gpt')), Infinity);
+  assert.equal(turnLimit(policy('pirten/gpt')), Infinity);
+  assert.equal(tokenLimit(policy('pirten/gpt')), 72000);
+  assert.equal(policy('pirten/gpt').fallbackTrim, false);
+  assert.equal(policy('work/gpt').fallbackTrim, true);
+  assert.equal(controls.status.textContent, '设置已保存');
+  input('enabled', false);
+  await save();
+  assert.equal(policy('work/gpt'), undefined);
+  assert.equal(host.options.providerRules[0].turnLimit, 5);
+});
+
+test('disabled, unknown and legacy URL rules stay in place through saves, resets and reactivation', async () => {
+  const entries = [
+    { match: DEFAULT_ORIGIN, modelPrefix: 'pirten/', turnLimit: 12, note: { keep: true } },
+    { match: 'gone', extra: 2 }, null, { match: 'work', tokenLimit: 96000, other: true },
+  ];
+  const { controls, host, ids, input, save, select } = await openSettings({
+    providerRules: entries, transportModels: ['gpt'], extra: true,
+  }, { listed: ['work'] });
+  assert.deepEqual(ids(), ['work']);
+  controls.reset.emit('click');
+  input('turn-limit', 9);
+  await save();
+  assert.deepEqual(host.options.providerRules.slice(0, 3), entries.slice(0, 3));
+  assert.equal(host.options.providerRules[3].turnLimit, 9);
+  assert.equal(host.options.providerRules[3].tokenLimit, 180000);
+  assert.equal(host.options.providerRules[3].other, true);
+  assert.equal(host.options.extra, true);
+  assert.equal((await (await transport({}, host.options)).auth.methods[0].authorize()).metadata.baseURL, DEFAULT_ORIGIN + '/v1');
+  host.listed.push('pirten');
+  host.visibility(true);
+  await tick();
+  assert.deepEqual(ids(), ['pirten', 'work']);
+  select('pirten');
+  assert.equal(controls['turn-limit'].value, '12');
+  input('turn-limit', 42);
+  select('work');
+  input('turn-limit', 10);
+  host.listed = ['work'];
+  await save();
+  assert.deepEqual(ids(), ['work']);
+  assert.deepEqual(host.options.providerRules[0], entries[0]);
+  assert.equal(host.options.providerRules[3].turnLimit, 10);
+  assert.match(controls.status.textContent, /已停用/);
+  host.listed.push('pirten');
+  await controls.refresh.emit('click');
+  select('pirten');
+  assert.equal(controls['turn-limit'].value, '12');
+});
+
+test('refresh recovers from unavailable or invalid catalogs, preserving drafts until a confirmed removal', async () => {
+  const { controls, host, ids, refresh, input, save } = await openSettings({ match: 'work' }, { offline: true });
+  assert.deepEqual(ids(), []);
+  assert.equal(controls.save.disabled, true);
+  assert.equal(controls.editor.hidden, true);
+  assert.match(controls.status.textContent, /失败/);
+  host.offline = false;
+  host.listed = {};
+  await refresh();
+  assert.deepEqual(ids(), []);
+  host.listed = ['work'];
+  await refresh();
+  input('turn-limit', 23);
+  host.offline = true;
+  await save();
+  assert.equal(host.writes.length, 0);
+  host.offline = false;
+  await refresh();
+  assert.equal(controls['turn-limit'].value, '23');
+  host.listed = [];
+  await save();
+  assert.deepEqual(ids(), []);
+  assert.equal(controls.save.disabled, true);
+  assert.equal(host.writes.length, 0);
+  assert.match(controls.empty.textContent, /没有可选/);
+});
+
+test('each threshold follows its own switch, mode and language without losing its value', async () => {
+  const { controls, host, label, input, save } = await openSettings({ autoCompact: false, turnThreshold: 8, tokenThreshold: 82000 });
   for (const native of [false, true]) {
     for (const trim of [true, false]) {
-      controls['auto-compact'].checked = native;
-      controls['auto-compact'].emit('input');
-      controls['fallback-trim'].checked = trim;
-      controls['fallback-trim'].emit('input');
+      input('auto-compact', native);
+      input('fallback-trim', trim);
       assert.equal(controls['turn-limit'].disabled, !native && !trim);
       assert.equal(controls['token-limit'].disabled, !native && !trim);
-      for (const id of ['item-limit', 'history-recovery', 'signal-tokens']) {
-        assert.equal(controls[id].disabled, !native);
-      }
+      for (const id of ['item-limit', 'history-recovery', 'signal-tokens']) assert.equal(controls[id].disabled, !native);
     }
   }
-  controls['auto-compact'].checked = false;
-  controls['fallback-trim'].checked = true;
-  controls['fallback-trim'].emit('input');
-  controls['turn-limit'].value = '80';
-  controls['turn-limit'].emit('input');
-  assert.match(label('fallbackTrimHelp'), /摘要/);
-  changeTheme({ lang: 'en-US' });
-  assert.match(label('fallbackTrimHelp'), /checkpoint/);
+  assert.equal(controls['turn-limit'].value, '8');
+  assert.equal(controls['token-limit'].value, '82000');
+  input('turn-enabled', false);
+  input('token-enabled', false);
+  assert.equal(controls['no-trigger'].hidden, false);
+  input('item-limit', 30);
+  assert.equal(controls['no-trigger'].hidden, true);
+  assert.match(label('fallbackHelp'), /摘要/);
+  host.theme({ lang: 'en-US' });
+  assert.match(label('fallbackHelp'), /checkpoint/);
   assert.equal(controls.save.textContent, 'Save settings');
-  await controls.save.emit('click');
-  assert.equal(saved.turnLimit, 80);
-  assert.equal(saved.autoCompact, false);
-  assert.equal(saved.fallbackTrim, true);
+  await save();
+  const rule = host.options.providerRules[0];
+  assert.equal(rule.match, DEFAULT_ORIGIN);
+  assert.equal(rule.turnLimit, 8);
+  assert.equal(rule.tokenLimit, 82000);
+  assert.equal(rule.turnLimitEnabled, false);
+  assert.equal(rule.tokenLimitEnabled, false);
   assert.equal(controls.status.textContent, 'Settings saved');
 });
 
-test('the form waits for the bridge before accepting input', async () => {
-  let finish;
-  const loading = new Promise(resolve => { finish = resolve; });
-  const { controls } = await openSettings(loading);
-  for (const id of ['save', 'add-provider', 'reset', 'turn-limit']) assert.equal(controls[id].disabled, true);
-  finish({ autoCompact: false, turnLimit: 80 });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(controls.save.disabled, false);
-  assert.equal(controls['turn-limit'].value, '80');
-  assert.equal(controls['item-limit'].disabled, true);
+test('an invalid draft focuses the offending provider before writing, inactive inputs retain saved values', async () => {
+  const { controls, host, select, input, save } = await openSettings({ providerRules: [{ match: 'pirten', turnLimit: 8 }] });
+  input('turn-limit', 0);
+  select('work');
+  input('enabled', true);
+  await save();
+  assert.equal(controls['turn-limit'].focused, true);
+  assert.equal(controls['rule-title'].textContent, 'Pirten');
+  input('turn-enabled', false);
+  for (const [id, value] of [['item-limit', 100001], ['signal-tokens', ''], ['token-limit', 1.5]]) {
+    input(id, value);
+    await save();
+    assert.match(controls.status.textContent, /正整数/);
+    assert.equal(host.writes.length, 0);
+    input(id, 1);
+  }
+  await save();
+  assert.equal(host.options.providerRules[0].turnLimit, 8);
+  assert.equal(host.options.providerRules[0].turnLimitEnabled, false);
 });
 
-test('edits and resets while saving remain unsaved until the new draft is persisted', async () => {
+test('form waits for initial options and checks for conflicting changes before writing', async () => {
+  let finish;
+  const loading = new Promise(resolve => { finish = resolve; });
+  const { controls, host, input, save } = await openSettings(loading);
+  for (const id of ['save', 'reset', 'refresh']) assert.equal(controls[id].disabled, true);
+  assert.equal(controls.editor.hidden, true);
+  const entry = { match: 'pirten', turnLimit: 80 };
+  finish({ providerRules: [entry] });
+  await tick();
+  assert.equal(controls['turn-limit'].value, '80');
+  input('turn-limit', 9);
+  host.options = { providerRules: [entry, { match: 'elsewhere' }] };
+  await save();
+  assert.match(controls.status.textContent, /其他地方更改/);
+  assert.equal(host.writes.length, 0);
+  host.options = { providerRules: [{ turnLimit: 80, match: 'pirten' }] };
+  await save();
+  assert.equal(host.options.providerRules[0].turnLimit, 9);
+});
+
+test('edits and resets during a save remain unsaved until the new draft is persisted', async () => {
   for (const reset of [false, true]) {
-    const writes = [];
     let finish;
-    const { controls } = await openSettings({ turnLimit: 79, extra: true }, values => {
-      writes.push(values);
-      return new Promise(resolve => { finish = () => resolve(values); });
+    const { controls, host, input, save } = await openSettings({ turnLimit: 79, extra: true }, {
+      beforeWrite: () => new Promise(resolve => { finish = resolve; }),
     });
-    controls['token-limit'].value = '190000';
-    controls['token-limit'].emit('input');
-    const saving = controls.save.emit('click');
+    input('token-limit', 190000);
+    const saving = save();
+    await tick();
     assert.equal(controls.save.disabled, true);
     if (reset) controls.reset.emit('click');
-    else {
-      controls['turn-limit'].value = '80';
-      controls['turn-limit'].emit('input');
-    }
-    await controls.save.emit('click');
-    assert.equal(writes.length, 1);
+    else input('turn-limit', 80);
+    await save();
+    assert.equal(host.writes.length, 1);
     finish();
     await saving;
     assert.equal(controls.save.disabled, false);
     assert.equal(controls.status.textContent, '有未保存的修改');
     assert.equal(controls['state-pill'].textContent, '有未保存的修改');
-    const next = controls.save.emit('click');
-    finish();
-    await next;
-    assert.equal(writes[0].turnLimit, 79);
-    assert.equal(writes[1].turnLimit, reset ? 78 : 80);
-    assert.equal(writes[1].tokenLimit, reset ? 180000 : 190000);
-    assert.equal(writes[1].extra, reset ? undefined : true);
+    delete host.beforeWrite;
+    await save();
+    assert.equal(host.writes[0].providerRules[0].turnLimit, 79);
+    assert.equal(host.options.providerRules[0].turnLimit, reset ? 78 : 80);
+    assert.equal(host.options.providerRules[0].tokenLimit, reset ? 180000 : 190000);
+    assert.equal(host.options.extra, true);
     assert.equal(controls['state-pill'].textContent, '');
   }
 });
 
-test('dedicated Provider settings accept the same endpoints and model IDs as login', async () => {
-  let saved;
-  const { controls, changeTheme } = await openSettings({ transportModels: ['gpt'] }, values => { saved = values; });
-  const list = controls['provider-list'];
-  const models = controls['transport-models'];
-  const save = async (match, model) => {
-    saved = undefined;
-    list.children[0].querySelector('[data-rule-field="match"]').value = match;
-    list.emit('input');
-    models.value = model;
-    models.emit('input');
-    await controls.save.emit('click');
+test('dedicated settings accept the same endpoints and model IDs as login without changing ordinary rules', async () => {
+  const { controls, host, input, save } = await openSettings({ providerRules: [{ match: 'work' }] });
+  const submit = async (url, model) => {
+    input('transport-url', url);
+    input('transport-models', model);
+    await save();
   };
   for (const match of ['pirten', 'http://ordinary.example', 'http://127.1', 'https://a:0',
     'https://a:65536', 'https://a?', 'https://a/v1#', 'https://name@a', 'https://a/b c',
-    'https://a\\b', 'https://a:/v1', 'https://a?b', 'https://a/#b', 'ftp://a']) {
-    await save(match, 'gpt');
-    assert.equal(saved, undefined, match);
-    await assert.rejects(transport({}, { match, transportModels: ['gpt'] }));
+    'https://a\b', 'https://a:/v1', 'https://a?b', 'https://a/#b', 'ftp://a']) {
+    await submit(match, 'gpt');
+    assert.equal(host.writes.length, 0, match);
+    await assert.rejects(transport({}, { transportBaseURL: match, transportModels: ['gpt'] }));
   }
   for (const name of ['constructor', ' prototype ', '__proto__', 'two names', 'a\x01b']) {
-    await save('https://example.org', name);
-    assert.equal(saved, undefined, name);
+    await submit('https://example.org', name);
+    assert.equal(host.writes.length, 0, name);
     assert.match(controls.status.textContent, /模型 ID/);
     await assert.rejects(transport({}, { transportModels: [name] }));
   }
-  changeTheme({ lang: 'en' });
-  await save('http://ordinary.example', 'gpt');
+  host.theme({ lang: 'en' });
+  await submit('http://ordinary.example', 'gpt');
   assert.match(controls.status.textContent, /Use HTTPS/);
-  await save('http://ordinary.example', '');
-  assert.equal(saved.match, 'http://ordinary.example');
-  for (const match of ['https://EXAMPLE.org:443/base/v1/', 'http://127.0.0.1:8090', 'http://[::1]']) {
-    await save(match, ' gpt\nvendor/gpt, gpt ');
-    assert.equal(saved.match, match);
-    assert.deepEqual([...saved.transportModels], ['gpt', 'vendor/gpt']);
-    const plugin = await transport({}, saved);
+  for (const url of ['https://EXAMPLE.org:443/base/v1/', 'http://127.0.0.1:8090', 'http://[::1]']) {
+    await submit(url, ' gpt\nvendor/gpt, gpt ');
+    assert.equal(host.options.transportBaseURL, url);
+    assert.deepEqual(host.options.transportModels, ['gpt', 'vendor/gpt']);
+    assert.deepEqual(host.options.providerRules, [{ match: 'work' }]);
+    const plugin = await transport({}, host.options);
     assert.equal(plugin.auth.provider, 'pirten-compact');
   }
 });
 
-test('saving preserves namespace boundaries, model families and legacy bare model prefixes', async () => {
-  const options = { providerRules: [
+test('saving preserves namespace boundaries, model families, bare prefixes and an invalid first slot', async () => {
+  const options = { transportModels: ['gpt'], providerRules: [null, { match: DEFAULT_ORIGIN },
     { match: 'first', modelPrefix: 'vendor' }, { match: 'second', modelPrefix: 'vendor/gpt-' },
     { match: 'third', modelPrefix: 'bare-' },
   ] };
-  let saved;
-  const { controls } = await openSettings(options, values => { saved = values; });
-  await controls.save.emit('click');
-  for (const rules of [options, saved]) {
+  const { host, input, save } = await openSettings(options);
+  input('state-directory', '/new/state');
+  await save();
+  assert.deepEqual(host.options.providerRules, options.providerRules);
+  assert.equal(host.options.stateDirectory, '/new/state');
+  await assert.rejects(transport({}, host.options));
+  for (const rules of [options, host.options]) {
     assert.equal(providerRule('vendor/model', rules).match, 'first');
     assert.equal(providerRule('vendor/gpt-5', rules).match, 'second');
     assert.equal(providerRule('vendor2/model', rules), undefined);
@@ -204,88 +367,120 @@ test('saving preserves namespace boundaries, model families and legacy bare mode
   }
 });
 
-test('an invalid first rule cannot silently promote another login endpoint', async () => {
-  for (const providerRules of [[], [null, { match: 'https://free.pirten.com' }]]) {
-    const { controls } = await openSettings({ providerRules, transportModels: ['gpt'] }, () => assert.fail());
-    await controls.save.emit('click');
-    assert.match(controls.status.textContent, /需要填写 ID/);
+test('manifest, page and gateway agree on defaults, boundaries and legacy thresholds', () => {
+  const { defaults } = config;
+  assert.deepEqual(structuredClone(defaults), manifest.magpie.options);
+  for (const options of [{}, { pagePort: 34861 }, { other: 42 }, { providerRules: null }, { providerRules: [], match: 'pirten' }]) {
+    assert.equal(config.normalize(options).providerRules.length, 0);
+    assert.equal(providerRule('pirten/gpt', options), undefined);
   }
-});
-
-test('Magpie page manifest and shipped assets follow the official page contract', async () => {
-  const pkg = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
-  assert.equal(pkg.magpie.page.file, 'page/index.html');
-  assert.equal(pkg.magpie.page.icon, undefined);
-  assert.deepEqual(pkg.magpie.permissions, []);
-  for (const file of ['page/index.html', 'page/app.js', 'page/config.js', 'page/style.css']) {
-    const source = await readFile(path.join(root, file), 'utf8');
-    assert.ok(source.length > 100, file + ' is unexpectedly empty');
-  }
-  const html = await readFile(path.join(root, 'page/index.html'), 'utf8');
-  assert.match(html, /_magpie\/bridge\.js/);
-  assert.match(html, /magpie/);
-});
-
-async function pageConfig() {
-  const source = await readFile(path.join(root, 'page/config.js'), 'utf8');
-  const context = { globalThis: {} };
-  vm.runInNewContext(source, context);
-  return context.globalThis.PirtenPageConfig;
-}
-
-test('manifest, page and gateway agree on defaults, boundaries and legacy thresholds', async () => {
-  const config = await pageConfig();
-  const { magpie } = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
-  const { providerRules, ...defaults } = config.defaults;
-  assert.deepEqual(JSON.parse(JSON.stringify(defaults)), magpie.options);
-  assert.equal(defaults.match, DEFAULT_ORIGIN);
-  assert.equal(providerRule('pirten/gpt', { providerRules }).prefix, providerRule('pirten/gpt', magpie.options).prefix);
-  for (const [key, read, min, max] of [
+  for (const [key, readLimit, min, max] of [
     ['turnLimit', turnLimit, 1, Number.MAX_SAFE_INTEGER], ['tokenLimit', tokenLimit, 1, Number.MAX_SAFE_INTEGER],
     ['modelItemLimit', modelItemLimit, 0, 100000], ['signalTokens', signalTokens, 1, Number.MAX_SAFE_INTEGER],
   ]) {
-    assert.equal(read(), defaults[key]);
+    assert.equal(readLimit(), defaults[key]);
     for (const value of [min, max, min - 1, max + 1, 1.5, true, String(max)]) {
       const options = { [key]: value };
       const expected = value === min || value === max ? value : defaults[key];
-      assert.equal(read(options), expected, key);
-      assert.equal(config.normalize(options)[key], expected, key);
+      assert.equal(readLimit(options), expected, key);
+      assert.equal(config.policy({}, options)[key], expected, key);
+      assert.equal(config.normalize(options).providerRules.length, 1);
     }
   }
   const legacy = { turnThreshold: 80, tokenThreshold: 200000 };
   const current = { ...legacy, turnLimit: 79, tokenLimit: 190000 };
   for (const options of [legacy, current]) {
-    assert.equal(turnLimit(options), options.turnLimit ?? 80);
-    assert.equal(tokenLimit(options), options.tokenLimit ?? 200000);
-    assert.equal(config.normalize(options).turnLimit, turnLimit(options));
-    assert.equal(config.normalize(options).tokenLimit, tokenLimit(options));
+    assert.equal(config.normalize(options).providerRules[0].match, providerRule('pirten/gpt', options).match);
+    assert.equal(config.policy(options).turnLimit, turnLimit(options));
+    assert.equal(config.policy(options).tokenLimit, tokenLimit(options));
+    assert.equal(config.policy(options, legacy).turnLimit, turnLimit(ruleOptions(options, legacy)));
+    assert.equal(config.policy(options, legacy).tokenLimit, tokenLimit(ruleOptions(options, legacy)));
   }
 });
 
-test('page config normalizes thresholds, provider rules and model names', async () => {
-  const config = await pageConfig();
-  const values = config.normalize({
-    providerRules: [{ match: 'pirten', modelPrefix: 'pirten' }, { match: 'https://free.pirten.com' }],
-    turnLimit: 99, tokenLimit: 1, modelItemLimit: -1,
-    transportModels: 'gpt-5.4\n gpt-5.4, gpt-5.3 ', rotateIds: true,
-  });
-  assert.deepEqual(JSON.parse(JSON.stringify(values.providerRules)), [
-    { match: 'pirten', modelPrefix: 'pirten' },
-    { match: 'https://free.pirten.com', modelPrefix: '' },
-  ]);
-  assert.equal(values.turnLimit, 99);
-  assert.equal(values.tokenLimit, 1);
-  assert.equal(values.modelItemLimit, 0);
-  assert.deepEqual(JSON.parse(JSON.stringify(values.transportModels)), ['gpt-5.4', 'gpt-5.3']);
-  assert.equal(values.rotateIds, true);
+test('the bootstrap opens the service through Magpie web or its desktop loopback port', async () => {
+  const { magpie } = manifest;
+  assert.equal(magpie.name, 'Magpie 自动压缩插件');
+  assert.equal(magpie.page.file, 'page/index.html');
+  assert.deepEqual(magpie.permissions, ['providers:list']);
+  assert.match(await read(magpie.page.file), /_magpie\/bridge\.js/);
+  const source = await read('page/boot.js');
+  for (const [service, options, expected] of [
+    ['https://gateway.example/service/', {}, 'https://gateway.example/service/'],
+    ['', { pagePort: 35143 }, 'http://127.0.0.1:35143/'],
+    ['', {}, 'http://127.0.0.1:' + magpie.page.service.port + '/'],
+    ['', { pagePort: 65536 }, undefined],
+  ]) {
+    const retry = new PageElement();
+    let location;
+    vm.runInNewContext(source, {
+      magpie: { ready: Promise.resolve({ lang: 'zh' }), service, options: { get: () => options } },
+      document: { getElementById: id => id === 'retry' ? retry : new PageElement() },
+      location: { replace: url => { location = url; } }, setTimeout() {}, clearTimeout() {},
+    });
+    await tick();
+    assert.equal(location, expected);
+    assert.equal(retry.hidden, !!expected);
+  }
 });
 
-test('page source uses only bridge options and theme APIs', async () => {
-  const source = await readFile(path.join(root, 'page/app.js'), 'utf8');
-  assert.match(source, /magpie\.options\.get/);
-  assert.match(source, /magpie\.options\.set/);
-  assert.match(source, /magpie\.ready/);
-  assert.match(source, /magpie\.onTheme/);
-  assert.doesNotMatch(source, /fetch\s*\(/);
-  assert.doesNotMatch(source, /XMLHttpRequest/);
+test('service bridge accepts only parent replies and forwards options, visibility, theme and declared reads', async () => {
+  const sent = [];
+  let receive;
+  const parent = { postMessage: msg => sent.push(structuredClone(msg)) };
+  const documentElement = { style: { setProperty() {} } };
+  const frame = vm.createContext({ document: { documentElement }, parent, setTimeout, clearTimeout,
+    addEventListener: (name, listener) => { if (name === 'message') receive = listener; },
+  });
+  vm.runInContext(await read('page/bridge.js'), frame);
+  const reply = (data, source = parent) => receive({ source, data: { magpie: 1, ...data } });
+  assert.equal(sent[0].method, 'hello');
+  reply({ id: sent[0].id, result: { lang: 'other' } }, {});
+  reply({ id: sent[0].id, result: { lang: 'zh' } });
+  assert.equal((await frame.magpie.ready).lang, 'zh');
+  let visible;
+  frame.magpie.onVisibility(value => { visible = value; });
+  reply({ event: 'visibility', data: { visible: true } });
+  assert.equal(visible, true);
+  reply({ event: 'theme', data: { lang: 'en' } });
+  assert.equal(documentElement.lang, 'en');
+  const providers = frame.magpie.read('providers:list');
+  const save = frame.magpie.options.set({ providerRules: [] });
+  assert.deepEqual(sent[1].params, { name: 'providers:list' });
+  assert.deepEqual(sent[2].params, { options: { providerRules: [] } });
+  reply({ id: sent[2].id, error: 'write failed' });
+  reply({ id: sent[1].id, result: [{ id: 'work' }] });
+  await assert.rejects(save, /write failed/);
+  assert.deepEqual(await providers, [{ id: 'work' }]);
+});
+
+test('page service only serves local assets and provider IDs from the local gateway catalog', async t => {
+  let catalog = { data: [{ id: 'work/vendor/model' }, { id: 'work/gpt' }, { id: 'plain', owned_by: 'office' }, null, {}] };
+  const server = createServer((request, response) => {
+    assert.equal(request.url, '/v1/models');
+    response.end(JSON.stringify(catalog));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const address = '127.0.0.1:' + server.address().port;
+  const handle = settingsHandler(34861, address);
+  const get = (path, { method = 'GET', host = '127.0.0.1:34861', origin = 'null' } = {}) =>
+    handle(new Request('http://127.0.0.1:34861/' + path, { method, headers: { host, origin } }));
+  const catalogResponse = await get('enabled');
+  assert.deepEqual(await catalogResponse.json(), ['work', 'office']);
+  assert.equal(catalogResponse.headers.get('access-control-allow-origin'), 'null');
+  assert.equal((await get('enabled', { origin: 'https://example.org' })).status, 403);
+  assert.equal((await get('', { host: 'example.org' })).status, 403);
+  assert.equal((await get('enabled', { method: 'POST' })).status, 405);
+  for (const path of ['', 'app.js', 'style.css', 'bridge.js', 'config.js']) {
+    const response = await get(path);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-security-policy'), /frame-ancestors .*wails:/);
+    assert.equal(await response.text(), await read('page/' + (path || 'settings.html')));
+  }
+  for (const path of ['package.json', 'pirten.hooks.mjs', 'other']) assert.equal((await get(path)).status, 404);
+  await assert.rejects(listedProviders('example.org:3000'), /local Magpie/);
+  catalog = { invalid: [] };
+  assert.equal((await get('enabled')).status, 503);
 });

@@ -1,6 +1,7 @@
 // Optional OpenCode-compatible provider entry, loaded by Magpie's Bun host.
 // A normal onProvider callback has no access to the outgoing HTTP headers.
 import { ruleOptions, transportEndpoint, transportModel, transportRule } from './pirten.middleware.js';
+import { startSettings } from './page-service.mjs';
 
 const ID = 'pirten-compact';
 
@@ -40,7 +41,8 @@ function requestHeaders(init, key, rotate) {
   return headers;
 }
 
-export default async function pirtenProvider(_input, options = {}) {
+export default async function autoCompact(input, options = {}) {
+  if (input?.magpie && globalThis.Bun && process.env.MAGPIE_ADDR) startSettings(options);
   const names = options?.transportModels;
   if (!Array.isArray(names) || !names.length) return {};
   const baseURL = apiBase(options);
@@ -53,7 +55,7 @@ export default async function pirtenProvider(_input, options = {}) {
   return {
     config(config) {
       config.provider[ID] = {
-        name: 'Pirten Compact', npm: '@ai-sdk/openai', api: baseURL, models,
+        name: 'Magpie Auto Compact', npm: '@ai-sdk/openai', api: baseURL, models,
       };
     },
     auth: {

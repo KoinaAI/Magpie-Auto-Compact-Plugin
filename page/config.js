@@ -1,9 +1,10 @@
 ((root) => {
   const defaults = Object.freeze({
-    match: 'https://free.pirten.com',
-    providerRules: [{ match: 'https://free.pirten.com', modelPrefix: 'pirten/' }],
+    providerRules: [],
     autoCompact: true,
+    turnLimitEnabled: true,
     turnLimit: 78,
+    tokenLimitEnabled: true,
     tokenLimit: 180000,
     modelItemLimit: 0,
     historyRecovery: true,
@@ -14,61 +15,76 @@
     stateDirectory: '',
   });
 
-  function safeInteger(number, minimum, maximum, fallback) {
-    if (!Number.isSafeInteger(number) || number < minimum || (maximum && number > maximum)) return fallback;
-    return number;
-  }
-
   function modelNames(value) {
     const names = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/[\r\n,]+/) : [];
     return [...new Set(names.map(name => typeof name === 'string' ? name.trim() : '').filter(Boolean))];
   }
 
-  // Match the origin syntax supported by the gateway's URL-less JS runtime.
-  function apiOrigin(value) {
-    const parts = /^(https?):\/\/(\[[\da-f:]+\]|[a-z\d.-]+)(?::(\d{1,5}))?(?:\/[^?#\\\s]*)?$/i.exec(value);
-    if (!parts || Number(parts[3]) === 0) return;
+  function transportURL(value) {
+    if (!/^(https?):\/\/(\[[\da-f:]+\]|[a-z\d.-]+)(?::(\d{1,5}))?(?:\/[^?#\\\s]*)?$/i.test(value)) return false;
     try {
       const url = new URL(value);
-      if (url.hostname === parts[2].toLowerCase()) return url.origin;
-    } catch { return; }
-  }
-
-  function providerRules(value, source) {
-    let rules = value;
-    if (!Array.isArray(value)) {
-      rules = source.match == null && source.modelPrefix == null ? defaults.providerRules :
-        [{ match: source.match ?? defaults.match, modelPrefix: source.modelPrefix }];
-    }
-    // Keep the first slot even when invalid. Dropping it could change the
-    // endpoint used for login when saving an unrelated setting.
-    if (!rules.length) rules = [{}];
-    return rules.map(rule => ({
-      ...rule,
-      match: typeof rule?.match === 'string' ? rule.match.trim() : '',
-      modelPrefix: typeof rule?.modelPrefix === 'string' ? rule.modelPrefix.trim() : '',
-    }));
+      const host = value.split('://')[1].split('/')[0].replace(/:\d+$/, '').toLowerCase();
+      return url.hostname === host && url.port !== '0' &&
+        (url.protocol === 'https:' || host === '127.0.0.1' || host === '[::1]');
+    } catch { return false; }
   }
 
   function normalize(value) {
     const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-    const rules = providerRules(source.providerRules, source);
+    const options = { ...source };
+    // Keep disabled, unknown and legacy entries intact, including their order.
+    // A URL in the first slot may still be used for a legacy transport login.
+    if (!Array.isArray(source.providerRules)) {
+      const legacy = !Object.hasOwn(source, 'providerRules') && [
+        'match', 'modelPrefix', 'turnLimit', 'turnThreshold', 'tokenLimit', 'tokenThreshold', 'modelItemLimit',
+        'autoCompact', 'fallbackTrim', 'rotateIds', 'historyRecovery', 'signalTokens', 'transportModels', 'stateDirectory',
+      ].some(key => Object.hasOwn(source, key));
+      options.providerRules = legacy ? [{
+        match: source.match ?? 'https://free.pirten.com', modelPrefix: source.modelPrefix ?? '',
+      }] : [];
+    }
+    return options;
+  }
+
+  function providerId(rule) {
+    const match = typeof rule?.match === 'string' ? rule.match.trim() : '';
+    if (!match.includes('://')) return match;
+    const prefix = typeof rule.modelPrefix === 'string' ? rule.modelPrefix.trim() : '';
+    if (prefix) return prefix.split('/')[0];
+    try { return new URL(match).origin === 'https://free.pirten.com' ? 'pirten' : ''; }
+    catch { return ''; }
+  }
+
+  function positive(value, fallback) {
+    return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+  }
+
+  function policy(options, entry) {
+    const source = { ...options, ...entry };
     return {
-      ...source,
-      match: rules[0].match,
-      providerRules: rules,
+      enabled: Boolean(entry) && entry.enabled !== false,
       autoCompact: source.autoCompact !== false,
-      turnLimit: safeInteger(source.turnLimit ?? source.turnThreshold, 1, 0, defaults.turnLimit),
-      tokenLimit: safeInteger(source.tokenLimit ?? source.tokenThreshold, 1, 0, defaults.tokenLimit),
-      modelItemLimit: safeInteger(source.modelItemLimit, 0, 100000, defaults.modelItemLimit),
+      turnLimitEnabled: source.turnLimitEnabled !== false,
+      turnLimit: positive(entry?.turnLimit ?? entry?.turnThreshold ?? options.turnLimit ?? options.turnThreshold, defaults.turnLimit),
+      tokenLimitEnabled: source.tokenLimitEnabled !== false,
+      tokenLimit: positive(entry?.tokenLimit ?? entry?.tokenThreshold ?? options.tokenLimit ?? options.tokenThreshold, defaults.tokenLimit),
+      modelItemLimit: source.modelItemLimit <= 100000 ? positive(source.modelItemLimit, 0) : 0,
       historyRecovery: source.historyRecovery !== false,
       rotateIds: source.rotateIds === true,
       fallbackTrim: source.fallbackTrim !== false,
-      transportModels: modelNames(source.transportModels),
-      signalTokens: safeInteger(source.signalTokens, 1, 0, defaults.signalTokens),
-      stateDirectory: typeof source.stateDirectory === 'string' ? source.stateDirectory.trim() : '',
+      signalTokens: positive(source.signalTokens, defaults.signalTokens),
     };
   }
 
-  root.PirtenPageConfig = Object.freeze({ defaults, modelNames, apiOrigin, normalize });
+  function activeProviders(providers, listed) {
+    if (!Array.isArray(providers) || !Array.isArray(listed) || listed.some(id => typeof id !== 'string')) {
+      throw new Error('Invalid provider list');
+    }
+    const ids = new Set(listed);
+    return providers.filter(provider => typeof provider?.id === 'string' && provider.id &&
+      provider.enabled !== false && provider.off !== true && provider.on !== false && ids.delete(provider.id));
+  }
+
+  root.AutoCompactConfig = Object.freeze({ defaults, modelNames, transportURL, normalize, providerId, policy, activeProviders });
 })(globalThis);

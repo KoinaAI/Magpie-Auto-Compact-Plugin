@@ -246,6 +246,62 @@ function runMagpie(binary, args, env, cwd, input) {
   return result.stdout;
 }
 
+async function reservePorts() {
+  const servers = [createServer(), createServer()];
+  try {
+    for (const server of servers) {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+    }
+    return servers.map(server => server.address().port);
+  } finally {
+    await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
+  }
+}
+
+async function checkProviders(binary, env, root, baseUrl, pagePort) {
+  const page = 'http://127.0.0.1:' + pagePort + '/';
+  const catalogs = [];
+  async function checkCatalog(expected) {
+    // The gateway reloads its provider list asynchronously after a CLI change.
+    let listed;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      try {
+        const response = await fetch(page + 'enabled', { headers: { Origin: 'null' }, signal: AbortSignal.timeout(2000) });
+        if (response.ok) {
+          listed = (await response.json()).sort();
+          if (listed.join() === expected.join()) break;
+        }
+      } catch (error) {
+        listed = error.message;
+      }
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    assert.deepEqual(listed, expected);
+    catalogs.push(listed);
+  }
+  await checkCatalog([PROVIDER]);
+  assert.match(await (await fetch(page)).text(), /id="provider-list"/);
+  runMagpie(binary, ['provider', 'on', 'work'], env, root);
+  await checkCatalog([PROVIDER, 'work']);
+  const totals = [];
+  for (const model of ['work/work-model', PROVIDER + '/' + MODEL, 'work/work-model']) {
+    const response = await fetch(baseUrl + '/responses', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, stream: true, input: [{ role: 'user', content: 'Reply OK' }],
+        client_metadata: { session_id: 'shared-session', 'x-codex-window-id': 'shared-session:0' } }),
+    });
+    assert.equal(response.status, 200);
+    const completed = (await response.text()).split('\n').filter(line => line.startsWith('data: {'))
+      .map(line => JSON.parse(line.slice(6))).find(event => event.type === 'response.completed');
+    totals.push(completed?.response.usage.total_tokens);
+  }
+  assert.deepEqual(totals, [12, 12, 900000]);
+  runMagpie(binary, ['provider', 'off', 'work'], env, root);
+  await checkCatalog([PROVIDER]);
+  console.log(JSON.stringify({ verified: true, catalogs, totals }));
+}
+
 async function run(root, rotated) {
   const target = rotated ? TOOL_REQUESTS : TURN_LIMIT + 2;
   let ordinary = 0;
@@ -262,9 +318,10 @@ async function run(root, rotated) {
   if (bundled) cpSync(app, path.join(portable, 'magpie.app'), { recursive: true });
   else copyFileSync(MAGPIE_SOURCE, binary);
   writeFileSync(path.join(portable, '.portable'), '');
-  for (const name of ['package.json', 'pirten.hooks.mjs', 'pirten.middleware.js', 'pirten.provider.mjs']) {
+  for (const name of ['package.json', 'pirten.hooks.mjs', 'pirten.middleware.js', 'pirten.provider.mjs', 'page-service.mjs']) {
     copyFileSync(path.join(ROOT, name), path.join(plugin, name));
   }
+  cpSync(path.join(ROOT, 'page'), path.join(plugin, 'page'), { recursive: true });
   const home = path.join(root, 'home');
   const config = path.join(root, 'config');
   const cache = path.join(root, 'cache');
@@ -383,10 +440,7 @@ async function run(root, rotated) {
   let client;
   try {
     const upstreamPort = server.address().port;
-    const gatewayReservation = createServer().listen(0, '127.0.0.1');
-    await once(gatewayReservation, 'listening');
-    const gatewayPort = gatewayReservation.address().port;
-    await new Promise((resolve, reject) => gatewayReservation.close(error => error ? reject(error) : resolve()));
+    const [gatewayPort, pagePort] = await reservePorts();
     env.MAGPIE_ADDR = '127.0.0.1:' + gatewayPort;
     const endpoint = 'http://127.0.0.1:' + upstreamPort;
 
@@ -401,7 +455,11 @@ async function run(root, rotated) {
       // A stale legacy match must never override the first provider rule.
       match: rotated ? 'http://127.0.0.1:1' : endpoint,
       modelPrefix: PROVIDER + '/',
-      providerRules: [{ match: endpoint, modelPrefix: PROVIDER + '/' }],
+      pagePort,
+      providerRules: [
+        { match: endpoint, modelPrefix: PROVIDER + '/' },
+        { match: 'work', turnLimit: 2, tokenLimitEnabled: false, tokenLimit: 1, signalTokens: 900000 },
+      ],
       autoCompact: true,
       turnLimit: TURN_LIMIT,
       modelItemLimit: 0,
@@ -412,9 +470,14 @@ async function run(root, rotated) {
       stateDirectory: state,
     })], env, root);
     if (rotated) runMagpie(binary, ['plugin', 'login', 'pirten-compact', 'api'], env, root, 'local-integration-fixture\n');
-    else runMagpie(binary, ['provider', 'add', 'Pirten', 'id=pirten', 'responses=' + endpoint + '/v1',
-      'key=local-integration-fixture', 'models=' + MODEL, 'list=off', 'errors=pass', 'patience=off', 'socket=off',
-      'codex=as-sent'], env, root);
+    else {
+      for (const [id, model, key] of [[PROVIDER, MODEL, 'local-integration-fixture'], ['work', 'work-model', 'local-work-fixture']]) {
+        runMagpie(binary, ['provider', 'add', id, 'id=' + id, 'responses=' + endpoint + '/v1',
+          'key=' + key, 'models=' + model, 'list=off', 'errors=pass', 'patience=off', 'socket=off',
+          'codex=as-sent'], env, root);
+      }
+      runMagpie(binary, ['provider', 'off', 'work'], env, root);
+    }
 
     gateway = spawn(binary, ['serve'], { env, cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
     let gatewayLog = '';
@@ -595,6 +658,9 @@ async function run(root, rotated) {
         }
         console.log(JSON.stringify({ verified: true, rejection: name, statuses }));
       }
+      scenario = 'providers';
+      await checkProviders(binary, env, root, baseUrl, pagePort);
+      assert.deepEqual(errors, []);
     }
   } finally {
     if (client) await client.close();
